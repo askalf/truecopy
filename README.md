@@ -225,15 +225,14 @@ Also: [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security 
 
 ## The agent-security stack
 
-Three layers, one defense, each usable on its own:
+Two layers, one defense, each usable on its own:
 
 | Project | Layer | Answers |
 |---|---|---|
 | **[redstamp](https://github.com/askalf/redstamp)** | the call | Is *this* action safe to run right now? |
 | **truecopy** *(you are here)* | the tool | Is this the exact skill or server I vetted? |
-| **[plumbline](https://github.com/askalf/plumbline)** | the trajectory | Did the whole sequence of actions stay on the declared job? |
 
-truecopy and redstamp share one detection engine, so they are a pair, not a duplicate: truecopy vets the tool, redstamp contains the call. plumbline watches from above, out of band and read-only, and catches an escape assembled from steps that were each allowed.
+truecopy and redstamp share one detection engine, so they are a pair, not a duplicate: truecopy vets the tool, redstamp contains the call.
 
 ---
 
