@@ -337,7 +337,7 @@ test('a gate is recognised at any release, and vouched for only where it checks 
 
   // 0.10.6 and everything before it passes instructions through unread
   for (const v of ['0.10.6', '0.10.5', '0.9.12', '0.2.0']) {
-    assert.match(gateConcern(gateOf('-y', '-p', `@askalf/truecopy@${v}`)), new RegExp(`pinned to truecopy ${v.replace(/\./g, '\\.')}, which passes a server's instructions through unread`), v);
+    assert.ok(gateConcern(gateOf('-y', '-p', `@askalf/truecopy@${v}`)).includes(`pinned to truecopy ${v}, which passes a server's instructions through unread`), v);
   }
   for (const v of ['0.10.7', '0.11.0', '1.0.0', '10.0.0']) assert.equal(gateConcern(gateOf('-y', '-p', `@askalf/truecopy@${v}`)), null, v);
   assert.match(gateConcern(gateOf('-y', '--package=github:askalf/truecopy#v0.10.6')), /pinned to truecopy 0\.10\.6/);

@@ -779,11 +779,11 @@ test('a skill pinned under the server\'s name between the check and the pin is n
   assert.ok(!fs.existsSync(file), 'and the manifest was taken back out');
 
   // with no conflict the same call pins, and a refusal never creates a lock
-  const fresh = path.join(dir, 'fresh.lock');
-  fs.writeFileSync(file, JSON.stringify(manifest));
-  assert.equal(pin(file, { lockPath: fresh, name: 'deploy', check: () => 'not now' }).why, 'not now');
-  assert.ok(!fs.existsSync(fresh));
-  assert.equal(pin(file, { lockPath: fresh, name: 'deploy', check: () => null }).ok, true);
+  const fresh = path.join(dir, 'fresh.lock'), other = path.join(dir, 'other.json');
+  fs.writeFileSync(other, JSON.stringify(manifest));
+  assert.equal(pin(other, { lockPath: fresh, name: 'deploy', check: () => 'not now' }).why, 'not now');
+  assert.throws(() => fs.readFileSync(fresh), /ENOENT/);
+  assert.equal(pin(other, { lockPath: fresh, name: 'deploy', check: () => null }).ok, true);
 });
 
 test('the guard on a manifest is not taken from a run that is still going, and is released only by its owner', () => {
