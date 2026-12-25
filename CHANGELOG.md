@@ -35,10 +35,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   that the gate is not pinned to a release that passes instructions through
   (0.10.6 or earlier), that the entry's `env` does not decide what runs as the
   gate, that every absolute path on the way to the gate is one named with
-  `mcp status --trust-gate <path>`, and that the file the gate opens from the
-  directory the server starts in is the lock being checked, both compared as
-  the filesystem resolves them; a server with a `cwd` of its own gets the
-  `--lock` it needs.
+  `mcp status --trust-gate <path>` and written the way the filesystem spells
+  it, that the file the gate opens from the directory the server starts in is
+  the lock being checked, and that neither that directory nor that lock is
+  reached through a link; a server with a `cwd` of its own gets the `--lock`
+  it needs.
 - **`truecopy snapshot --name <n> -- <server cmd>`** captures one server from
   its command line, to stdout or `--out <file>`.
 - **The library exports the same pieces**: `captureServer`, `buildManifest`,
@@ -100,9 +101,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 - **`add --mcp` writes manifests only where it says.** It refuses a symlink on
   the manifest's path, a file another pin names as its source (however that
   source is spelled) and a pinned skill's directory, and creates its temporary
-  files exclusively. The manifest is written inside the lock update, together
-  with its pin, so a pin that fails leaves the previous manifest untouched and
-  no other command can pin bytes that were only provisional.
+  files exclusively. A manifest is written only inside a lock update, so a pin
+  that fails leaves the previous manifest untouched and no other command can
+  pin bytes that were only provisional. Bytes a pin points at are never
+  replaced: a changed manifest is written next to the old one first, so a run
+  that is cut off leaves a lock that still verifies.
 - **`mcp install` and `mcp uninstall` replace the config they read.** The path
   is resolved once by the filesystem and used for both, so a path such as
   `api/../config.json`, where `api` is a link, no longer has one file read and

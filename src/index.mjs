@@ -3,7 +3,7 @@
 // pairs with warden's runtime firewall: vet it → contain it.
 import { loadSkill, manifestSkill, skillHash, joinScanText, PIECE_JOIN, INSTRUCTIONS_PART, RESERVED_PARTS, instructionsHash } from './skill.mjs';
 import { scanSkill, detectionInfo } from './scan.mjs';
-import { readLock, writeLock, updateLock, DEFAULT_LOCK, LEGACY_LOCK, resolveLock } from './lock.mjs';
+import { readLock, writeLock, updateLock, guardPath, DEFAULT_LOCK, LEGACY_LOCK, resolveLock } from './lock.mjs';
 import { signHash, verifyHashSig, keyId, ensureKey } from './sign.mjs';
 import { loadTrust, trustedSigner, trustKey, untrustKey, listTrust } from './trust.mjs';
 import { sha256, canonicalJson } from './hash.mjs';
@@ -69,7 +69,9 @@ export function pin(source, opts = {}) {
   // The source is read once more inside the guard. Scanning takes a while, and
   // a command that replaces the same file (`add --mcp` writing a manifest) may
   // have committed in between: the pin would then name bytes that are gone.
-  const unchanged = () => { try { return skillHash(loadSkill(source)) === loaded; } catch { return false; } };
+  // The guard is a file next to the lock while this runs: when the lock lives
+  // inside the directory being pinned, it is not part of what was pinned.
+  const unchanged = () => { try { return skillHash(loadSkill(source, { ignore: [guardPath(opts.lockPath || resolveLock())] })) === loaded; } catch { return false; } };
   return pinSkill(skill, {
     ...opts,
     check: (lock) => (opts.check && opts.check(lock)) || (unchanged() ? null : `${source} changed while it was being pinned: run the command again`),
@@ -81,7 +83,7 @@ export function pin(source, opts = {}) {
  * holds the content in memory (a manifest just captured from a live server)
  * comes here directly, and puts its file in place with `publish`.
  *
- * `check(lock)` and `publish()` both run inside the lock's guard, in that order,
+ * `check(lock)` and `publish(lock)` both run inside the lock's guard, in that order,
  * at the moment of the write. `check` sees the lock as it is then, so nothing
  * another process pinned since the caller last looked can be replaced unseen; a
  * reason (a string) refuses the pin and leaves the lock untouched. `publish`
@@ -109,10 +111,10 @@ export function pinSkill(skill, { lockPath = resolveLock(), sign = false, force 
   updateLock(lockPath, (lock, ctx) => {
     refused = check ? check(lock) || null : null;
     if (refused) return ctx.skip();
-    if (publish) ctx.undo(publish());
+    if (publish) ctx.undo(publish(lock));
     lock.skills[key] = entry;
   });
-  if (refused) return { ok: false, reason: 'refused', why: String(refused), skill };
+  if (refused) return { ok: false, reason: 'refused', why: typeof refused === 'symbol' ? refused : String(refused), skill };
   return { ok: true, name: key, hash, verdict: s.verdict, signed: sign, skill, advisories: s.advisories?.length || 0 };
 }
 

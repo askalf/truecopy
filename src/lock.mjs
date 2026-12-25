@@ -83,6 +83,8 @@ export function writeLock(lock, p = DEFAULT_LOCK) {
 // ---- exclusive updates -------------------------------------------------------
 
 const GUARD = (p) => `${p}.guard`;
+/** The file that marks the lock at `p` as being written. */
+export const guardPath = GUARD;
 const GUARD_WAIT_MS = 10_000;   // how long to queue behind another writer before giving up
 const GUARD_STALE_MS = 30_000;  // a guard older than this belonged to a process that died
 

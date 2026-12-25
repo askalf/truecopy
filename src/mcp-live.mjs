@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadSkill, manifestSkill, skillHash } from './skill.mjs';
 import { scanSkill, launchRisk } from './scan.mjs';
-import { readLock, resolveLock, DEFAULT_LOCK, LEGACY_LOCK } from './lock.mjs';
+import { readLock, updateLock, resolveLock, DEFAULT_LOCK, LEGACY_LOCK } from './lock.mjs';
 import { isSigningKeyName, SIGNING_KEY_ENV } from './sign.mjs';
 import { captureServer, buildManifest } from './snapshot.mjs';
 import {
@@ -120,11 +120,15 @@ function manifestClash(lock, file, name) {
   for (const [owner, entry] of Object.entries(lock.skills || {})) {
     if (owner === name || !entry || typeof entry.source !== 'string') continue;
     const hit = (inside) => ({ owner, source: entry.source, inside });
-    const src = whereIs(under(process.cwd(), entry.source));
+    // A source that is there is resolved as the whole path it is, however it is
+    // spelled (`skills/deploy/`, `.`); only one that is not gets taken apart.
+    let src = null;
+    try { const real = physical(under(process.cwd(), entry.source)); src = { at: real, real }; }
+    catch { src = whereIs(under(process.cwd(), entry.source)); }
     // Nothing on disk to ask about one of them: compare them as written.
     if (!src || !dest) { if (path.resolve(entry.source) === path.resolve(file)) return hit(false); continue; }
     if (src.real === dest.real) return hit(false);
-    if (dest.real.startsWith(src.real + path.sep)) return hit(true);
+    if (dest.real.startsWith(src.real.replace(/[\\/]$/, '') + path.sep)) return hit(true);
     try { if (fileId(src.real) === fileId(dest.real)) return hit(false); } catch { /* one of them is not there yet */ }
   }
   return null;
@@ -149,18 +153,40 @@ export function pinConflict(lock, file, name) {
   return null;
 }
 
+// Where the new bytes of a manifest wait while the old ones are still pinned.
+// `~` is a character no manifest file name has (manifestFileName), so this can
+// never be another server's manifest.
+const stagedPath = (file, hash) => `${file.replace(/\.json$/i, '')}~${hash.slice(0, 12)}.json`;
+// Exactly that name and nothing else: this decides what gets removed afterwards,
+// and the path it is asked about can come from the lock.
+const isStagedFor = (file, other) => {
+  const stem = file.replace(/\.json$/i, '');
+  return typeof other === 'string' && other.startsWith(stem) && /^~[0-9a-f]{12}\.json$/.test(other.slice(stem.length));
+};
+// Whether `file` holds something other than `body`. A file that is not there holds nothing else.
+function holdsOther(file, body) {
+  try { return !fs.readFileSync(file).equals(Buffer.from(body)); }
+  catch (e) { if (e && e.code === 'ENOENT') return false; throw e; }
+}
+const STALE = Symbol('the file changed since it was looked at');
+
 /**
- * Pin a newly captured manifest and put it in place at `file`, as one step.
- * → what pinSkill returns: { ok, name, hash, ... } or { ok: false, reason, why }
+ * Pin a newly captured manifest and put it in place at `file`.
+ * → what pinSkill returns: { ok, name, hash, source, ... } or { ok: false, reason, why }
  *
- * The capture is scanned, hashed and signed from memory. The file is written
- * inside the lock update, after the lock has been checked for a conflict and
- * right before the entry goes in. So there is no moment at which the new bytes
- * sit at the destination without their pin: another command cannot pin them
- * while they are provisional, two `add --mcp` runs cannot pin one run's hash
- * over the other's file, and a signing key that fails to load leaves the old
- * manifest untouched. If the lock cannot be written after all, the file is put
- * back the way it was while the lock is still held.
+ * The capture is scanned, hashed and signed from memory, and a file is written
+ * only inside a lock update, after the lock has been checked for a conflict. So
+ * another command cannot pin bytes that are only provisional, two `add --mcp`
+ * runs cannot pin one run's hash over the other's file, and a signing key that
+ * fails to load leaves the old manifest untouched.
+ *
+ * No step replaces bytes a pin still points at, so a run that is cut off, at
+ * any point, leaves a lock that verifies:
+ *  - when `file` is not there, or already holds these bytes, it is written (if
+ *    at all) and pinned in one lock update;
+ *  - when it holds other bytes, the new ones go to a file of their own next to
+ *    it and the pin is moved there; only then is `file` replaced and the pin
+ *    moved back, and the extra file removed.
  */
 export function pinManifest(file, manifest, { lockPath = resolveLock(), sign = false, force = false, name } = {}) {
   // Looked for before anything else, so the common refusals cost nothing; the
@@ -169,18 +195,67 @@ export function pinManifest(file, manifest, { lockPath = resolveLock(), sign = f
   const early = pinConflict(readLock(lockPath), file, name);
   if (early) return { ok: false, reason: 'refused', why: early };
   const body = JSON.stringify(manifest, null, 2) + '\n';
-  return pinSkill(manifestSkill(JSON.parse(body), file), {
-    lockPath, sign, force, name,
-    check: (lock) => pinConflict(lock, file, name),
-    publish: () => {
-      refuseSymlinks(file);
-      let previous = null;
-      try { previous = fs.readFileSync(file); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      writeFileAtomic(file, body);
-      return () => { if (previous === null) fs.unlinkSync(file); else writeFileAtomic(file, previous); };
+  const skillAt = (source) => manifestSkill(JSON.parse(body), source);
+  const opts = { lockPath, sign, force, name };
+  let before = null;        // where this server's pin pointed until now
+
+  if (!holdsOther(file, body)) {
+    const r = pinSkill(skillAt(file), {
+      ...opts,
+      // Decided out here, checked in there: a file that got other bytes in the
+      // meantime may be what a pin points at by now, and goes the long way.
+      check: (lock) => pinConflict(lock, file, name) || (holdsOther(file, body) ? STALE : null),
+      publish: (lock) => {
+        before = lock.skills[name]?.source;
+        refuseSymlinks(file);
+        if (fs.existsSync(file)) return null;
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        writeFileAtomic(file, body);
+        return () => fs.unlinkSync(file);
+      },
+    });
+    if (r.why !== STALE) return finish(r.ok ? { ...r, source: file } : r);
+  }
+
+  const staged = stagedPath(file, skillHash(skillAt(file)));
+  const first = pinSkill(skillAt(staged), {
+    ...opts,
+    check: (lock) => pinConflict(lock, file, name) || pinConflict(lock, staged, name),
+    publish: (lock) => {
+      before = lock.skills[name]?.source;
+      refuseSymlinks(staged);
+      if (!holdsOther(staged, body) && fs.existsSync(staged)) return null;   // left by a run that was cut off
+      fs.mkdirSync(path.dirname(staged), { recursive: true });
+      writeFileAtomic(staged, body);
+      return () => fs.unlinkSync(staged);
     },
   });
+  if (!first.ok) return first;
+  // The pin now holds the new bytes at `staged`, and nothing points at `file`.
+  let source = staged;
+  updateLock(lockPath, (lock, ctx) => {
+    const entry = lock.skills[name];
+    // Pinned again by someone else since, or the file was taken by another pin:
+    // what is in the lock stands, and so does this pin where it is.
+    if (!entry || entry.source !== staged || entry.hash !== first.hash || pinConflict(lock, file, name)) return ctx.skip();
+    refuseSymlinks(file);
+    writeFileAtomic(file, body);
+    entry.source = source = file;
+  });
+  return finish({ ...first, source });
+
+  // Remove what no pin points at any more: the extra file of this run, and one
+  // an earlier run left pinned when it was cut off.
+  function finish(result) {
+    if (!result.ok) return result;
+    try {
+      const pinned = new Set(Object.values(readLock(lockPath).skills).map((e) => e && e.source));
+      for (const f of new Set([stagedPath(file, result.hash), before])) {
+        if (isStagedFor(file, f) && !pinned.has(f)) { try { fs.unlinkSync(f); } catch { /* not there */ } }
+      }
+    } catch { /* tidying up: the pin is made either way */ }
+    return result;
+  }
 }
 
 // The launch a pin vouches for, read from the pinned manifest itself and only
@@ -254,6 +329,15 @@ export async function verifyLive({ lockPath = resolveLock(), configPath = DEFAUL
 // directory + separator + the text as written, and the filesystem follows it.
 const under = (dir, p) => (path.isAbsolute(p) ? p : `${dir}${path.sep}${p}`);
 const physical = (p) => fs.realpathSync.native(p);
+// Whether two spellings are the same text to this machine's filesystem.
+const sameSpelling = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+// Whether a path the config wrote, taken from `dir`, is followed without
+// passing a link: the file it leads to is then the path as it reads. A link
+// can lead somewhere else for every process that follows it
+// (`/proc/self/cwd` is the directory of whoever asks), and what status finds
+// behind one says nothing about what the gate will find there. `dir` is a
+// physical directory; `real` is where the path leads.
+const reachedPlainly = (dir, p, real) => sameSpelling(real, path.resolve(dir, p));
 function physicalDir(p) {
   const real = physical(p);
   if (!fs.statSync(real).isDirectory()) throw new Error(`${p} is not a directory`);
@@ -316,24 +400,28 @@ function gateDir(server, { cwd, env }) {
   if (!server.cwd) return { dir };
   const d = expandVars(server.cwd, { env, cwd });
   if (d.missing.length) return { unknown: `the directory the server starts in (${server.cwd}) cannot be resolved here` };
-  try { return { dir: physicalDir(under(dir, d.value)) }; }
+  let real;
+  try { real = physicalDir(under(dir, d.value)); }
   catch { return { unknown: `the directory the server starts in (${server.cwd}) does not exist here` }; }
+  if (!reachedPlainly(dir, d.value, real)) return { unknown: `the directory the server starts in (${server.cwd}) is reached through a link, and where a link leads can depend on the process that follows it` };
+  return { dir: real };
 }
 
 // The lock the gate in front of a server opens, as a path to hand the
 // filesystem: its `--lock` taken from the directory it starts in, or with none,
 // that directory's default lock, found the way resolveLock finds it.
-// → { dir, file } or { unknown: why }
+// → { dir, file, written } or { unknown: why }; `written` is the path as the
+//   config has it, relative to `dir` unless it is absolute.
 function gateOpens(server, lockFlag, where) {
   const g = gateDir(server, where);
   if (g.unknown) return g;
   if (lockFlag) {
     const l = expandVars(lockFlag, where);
     if (l.missing.length) return { unknown: `the gate's --lock (${lockFlag}) cannot be resolved here` };
-    return { dir: g.dir, file: under(g.dir, l.value) };
+    return { dir: g.dir, file: under(g.dir, l.value), written: l.value };
   }
-  const found = [DEFAULT_LOCK, LEGACY_LOCK].map((n) => under(g.dir, n)).find((f) => fs.existsSync(f));
-  return { dir: g.dir, file: found || under(g.dir, DEFAULT_LOCK) };
+  const found = [DEFAULT_LOCK, LEGACY_LOCK].find((n) => fs.existsSync(under(g.dir, n))) || DEFAULT_LOCK;
+  return { dir: g.dir, file: under(g.dir, found), written: found };
 }
 
 // Why a wrapped server is not gated the way the lock at `lockPath` expects, or
@@ -343,11 +431,16 @@ function gateOpens(server, lockFlag, where) {
 //    does not decide what runs as the gate (gateConcern);
 //  - every program on the way to it is one the config cannot point into the
 //    checkout: a bare name, or an absolute path the person running the check
-//    named themselves (`trusted`). An absolute path proves nothing by being
-//    absolute: `/proc/self/cwd/mcp-cli.mjs` is a file in the working tree;
+//    named themselves (`trusted`), written the way the filesystem spells it.
+//    An absolute path proves nothing by being absolute:
+//    `/proc/self/cwd/mcp-cli.mjs` is a file in the working tree, and a
+//    different one for a gate that starts in another directory;
 //  - the file it opens is the very lock being checked: both are opened here,
 //    each from its own starting directory, and compared as files. A lock that
-//    cannot be opened is a mismatch, whichever side it is on.
+//    cannot be opened is a mismatch, whichever side it is on;
+//  - the directory it starts in and the lock it opens are reached without
+//    passing a link, for the same reason: this process follows the link from
+//    where it stands, the gate from where it starts.
 function gateMismatch(server, lockPath, where, { trusted = [], platform = process.platform } = {}) {
   const { gate } = server;
   if (gate.name !== server.name) return gate.name === null ? 'the gate is given no --name' : `the gate enforces the pin of "${gate.name}"`;
@@ -362,20 +455,33 @@ function gateMismatch(server, lockPath, where, { trusted = [], platform = proces
   catch { return `there is no lock at ${lockPath} to hold the gate to`; }
   try { got = fileId(opens.file); }
   catch { return gate.lock ? `the gate's --lock (${gate.lock}) is not a file it can open from the directory it starts in` : 'the gate finds no lock in the directory it starts in'; }
+  if (!reachedPlainly(opens.dir, opens.written, physical(opens.file))) {
+    return `${gate.lock ? `the gate's --lock (${gate.lock})` : `the lock the gate finds (${opens.written})`} is reached through a link, and where a link leads can depend on the process that follows it`;
+  }
   if (got !== want) return `the gate reads another lock: ${gate.lock || path.relative(base, physical(opens.file)).split(path.sep).join('/')}`;
   return null;
 }
 
 // Why one of the programs on the way to the gate is not one to vouch for, or
 // null. `dir` is the directory the gate starts in.
+//
+// A trusted path is taken from where this process stands, since the person
+// running it named it. The path in the config is held to that one as text: it
+// has to be the spelling the filesystem itself gives the trusted file. Any
+// other spelling that leads there from here (a link in the checkout,
+// `/proc/self/cwd/...`) can lead somewhere else from the directory the gate
+// starts in, so being the same file here is not enough.
 function unvouchedProgram(programs, dir, { trusted, platform, cwd }) {
+  const fold = (t) => (platform === 'win32' ? t.toLowerCase() : t);
   const named = new Set();
-  for (const t of trusted) { try { named.add(fileId(under(physicalDir(cwd), t))); } catch { /* not a file here: it names nothing */ } }
+  for (const t of trusted) { try { named.add(fold(physical(under(physicalDir(cwd), t)))); } catch { /* not a file here: it names nothing */ } }
   for (const program of programs) {
     if (isAbsolutePath(program, platform)) {
-      let id = null;
-      try { id = fileId(program); } catch { /* not on this machine */ }
-      if (id === null || !named.has(id)) return `the gate is reached through ${program}: an absolute path counts only when it is named with --trust-gate`;
+      if (named.has(fold(program))) continue;
+      let real = null;
+      try { real = physical(program); } catch { /* not on this machine */ }
+      if (real !== null && named.has(fold(real))) return `the gate is reached through ${program}, which leads to the trusted ${real} from here and may not from where the gate starts: write the path as ${real}`;
+      return `the gate is reached through ${program}: an absolute path counts only when it is named with --trust-gate`;
     } else if (platform === 'win32') {
       // Windows looks for a bare name in the directory a process starts in
       // before it looks at PATH, and that directory is in the checkout.

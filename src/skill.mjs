@@ -75,7 +75,8 @@ function walk(dir, root, out = []) {
   return out;
 }
 
-function loadSkillDir(source) {
+// `ignore`: files to leave out of the walk, by path.
+function loadSkillDir(source, { ignore = [] } = {}) {
   // Walk from the realpath so the symlink escape check has a canonical root; the
   // stored paths stay relative, so this doesn't change a normal skill's identity.
   let root; try { root = fs.realpathSync(source); } catch { root = path.resolve(source); }
@@ -87,7 +88,13 @@ function loadSkillDir(source) {
   // verifies `drifted` (with an empty parts diff) on the other machine. Sorting the
   // relative path makes the identity separator-independent; POSIX hashes are
   // unchanged (their native path already == the relative path), Windows now matches.
+  const left = new Set();
+  for (const p of ignore) {
+    // Named through its directory as it physically is, the way the walk names files.
+    try { left.add(path.join(fs.realpathSync(path.dirname(path.resolve(p))), path.basename(p))); } catch { /* no such directory: nothing to leave out */ }
+  }
   const files = walk(root, root)
+    .filter(({ full }) => !left.has(full))
     .map(({ full, link }) => ({ full, link, path: path.relative(root, full).replace(/\\/g, '/') }))
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const entries = files.map(({ full, link, path: rel }) => ({
@@ -173,7 +180,7 @@ export function manifestSkill(j, source) {
   };
 }
 
-export function loadSkill(source) {
+export function loadSkill(source, opts = {}) {
   // Read first and branch on the error, rather than stat()-then-read(): a separate
   // existence/stat check re-resolves the path, leaving a TOCTOU window in which the
   // source could be swapped (e.g. a symlink) between the check and the read. A
@@ -181,7 +188,7 @@ export function loadSkill(source) {
   let raw;
   try { raw = fs.readFileSync(source, 'utf8'); }
   catch (e) {
-    if (e && e.code === 'EISDIR') return loadSkillDir(source);
+    if (e && e.code === 'EISDIR') return loadSkillDir(source, opts);
     if (e && e.code === 'ENOENT') throw new Error(`no such skill source: ${source}`);
     throw e;
   }
