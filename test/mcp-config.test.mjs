@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  readMcpConfig, writeMcpConfig, unwrapLaunch, wrapLaunch, gatePrefix, isGatePrefix, launchesViaCmd, expandVars, resolveLaunch, manifestFileName,
+  readMcpConfig, writeMcpConfig, unwrapLaunch, wrapLaunch, gatePrefix, isGatePrefix, gateConcern, launchesViaCmd, expandVars, resolveLaunch, manifestFileName,
   launchSha256, splitCommand,
 } from '../src/mcp-config.mjs';
 
@@ -58,7 +58,7 @@ test('wrapLaunch puts the gate in front, and unwrapLaunch reads the server launc
   const w = wrapLaunch({ name: 'fs', command: 'npx', args: ['-y', 'srv', '/work'], prefix: gatePrefix('1.2.3'), strict: true, lock: 'ci/truecopy.lock' });
   assert.deepEqual(w, { command: 'npx', args: ['-y', '-p', '@askalf/truecopy@1.2.3', 'truecopy-mcp', '--name=fs', '--strict', '--lock=ci/truecopy.lock', '--', 'npx', '-y', 'srv', '/work'] });
   assert.deepEqual(unwrapLaunch(w.command, w.args), {
-    wrapped: true, command: 'npx', args: ['-y', 'srv', '/work'], gate: { name: 'fs', lock: 'ci/truecopy.lock', strict: true },
+    wrapped: true, command: 'npx', args: ['-y', 'srv', '/work'], gate: { name: 'fs', lock: 'ci/truecopy.lock', strict: true, version: '1.2.3' },
   });
 });
 
@@ -168,9 +168,9 @@ test('unwrapLaunch takes no program on the way to the gate from the working tree
 
 test('unwrapLaunch reads the gate flags one way only, or not at all', () => {
   const read = (...flags) => unwrapLaunch('truecopy-mcp', [...flags, '--', 'srv']);
-  assert.deepEqual(read('--name', 'fs', '--lock', 'ci/x.lock', '--strict').gate, { name: 'fs', lock: 'ci/x.lock', strict: true });
-  assert.deepEqual(read('--strict', '--lock=x', '--name=fs').gate, { name: 'fs', lock: 'x', strict: true });
-  assert.deepEqual(read().gate, { name: null, lock: null, strict: false });
+  assert.deepEqual(read('--name', 'fs', '--lock', 'ci/x.lock', '--strict').gate, { name: 'fs', lock: 'ci/x.lock', strict: true, version: null });
+  assert.deepEqual(read('--strict', '--lock=x', '--name=fs').gate, { name: 'fs', lock: 'x', strict: true, version: null });
+  assert.deepEqual(read().gate, { name: null, lock: null, strict: false, version: null });
   for (const flags of [
     // truecopy-mcp takes `--name b` here, a reader that prefers `=` would take `a`
     ['--name=a', '--name', 'b'],
@@ -324,4 +324,36 @@ test('manifestFileName keeps a name safe on disk and tells colliding names apart
   assert.equal(manifestFileName('../../etc/passwd', taken), '__.._etc_passwd.json');
   assert.equal(manifestFileName('..', taken), '_.json');
   assert.equal(manifestFileName('', taken), '_-2.json');
+});
+
+test('a gate is recognised at any release, and vouched for only where it checks instructions', () => {
+  const tail = ['truecopy-mcp', '--name=fs', '--', 'srv'];
+  const gateOf = (...lead) => unwrapLaunch('npx', [...lead, ...tail]).gate;
+  // recognised either way: that is what lets install upgrade it and uninstall remove it
+  assert.equal(gateOf('-y', '-p', '@askalf/truecopy@0.10.6').version, '0.10.6');
+  assert.equal(gateOf('-y', '--package=github:askalf/truecopy#v0.9.0').version, '0.9.0');
+  assert.equal(gateOf('-y', '-p', '@askalf/truecopy').version, null);
+  assert.equal(unwrapLaunch('truecopy-mcp', ['--name=fs', '--', 'srv']).gate.version, null);
+
+  // 0.10.6 and everything before it passes instructions through unread
+  for (const v of ['0.10.6', '0.10.5', '0.9.12', '0.2.0']) {
+    assert.match(gateConcern(gateOf('-y', '-p', `@askalf/truecopy@${v}`)), new RegExp(`pinned to truecopy ${v.replace(/\./g, '\\.')}, which passes a server's instructions through unread`), v);
+  }
+  for (const v of ['0.10.7', '0.11.0', '1.0.0', '10.0.0']) assert.equal(gateConcern(gateOf('-y', '-p', `@askalf/truecopy@${v}`)), null, v);
+  assert.match(gateConcern(gateOf('-y', '--package=github:askalf/truecopy#v0.10.6')), /pinned to truecopy 0\.10\.6/);
+  // no release named: nothing known against it
+  assert.equal(gateConcern(gateOf('-y', '-p', '@askalf/truecopy')), null);
+
+  // two packages: which one's bin runs is not this reader's call
+  assert.equal(unwrapLaunch('npx', ['-y', '-p', '@askalf/truecopy@1.0.0', '-p', '@askalf/truecopy@0.10.6', ...tail]).wrapped, false);
+});
+
+test('an env block that decides what runs as the gate is a concern', () => {
+  const gate = unwrapLaunch('truecopy-mcp', ['--name=fs', '--', 'srv']).gate;
+  assert.equal(gateConcern(gate, { API_TOKEN: '${TOKEN}', HOME: '/home/me' }), null);
+  assert.equal(gateConcern(gate), null);
+  assert.equal(gateConcern(gate, null), null);
+  for (const name of ['PATH', 'Path', 'NODE_OPTIONS', 'NODE_PATH', 'npm_config_registry', 'NPM_CONFIG_USERCONFIG', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES']) {
+    assert.equal(gateConcern(gate, { TOKEN: 'x', [name]: 'anything' }), `the entry's env sets ${name}, which decides what runs as the gate`, name);
+  }
 });

@@ -32,9 +32,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   `mcp uninstall` restores the original launch, and `mcp status` shows which
   servers are pinned and gated (`--strict` exits 1 when one is not). `gated`
   means the config runs the server through the gate, under its own `--name`,
-  and that the lock the gate opens from the directory the server starts in is
-  the lock being checked; a server with a `cwd` of its own gets the `--lock` it
-  needs.
+  that the gate is not pinned to a release that passes instructions through
+  (0.10.6 or earlier), that the entry's `env` does not decide what runs as the
+  gate, and that the file the gate opens from the directory the server starts
+  in is the lock being checked, both compared as the filesystem resolves them;
+  a server with a `cwd` of its own gets the `--lock` it needs.
 - **`truecopy snapshot --name <n> -- <server cmd>`** captures one server from
   its command line, to stdout or `--out <file>`.
 - **The library exports the same pieces**: `captureServer`, `buildManifest`,
@@ -87,17 +89,23 @@ adheres to [Semantic Versioning](https://semver.org/).
   drifted tool on a later page) takes back the tools already served; they
   stayed callable before. No later list brings one back.
 - **`add --mcp` writes manifests only where it says.** It refuses a symlink on
-  the manifest's path and a file another pin names as its source, creates its
-  temporary files exclusively, and puts the previous manifest back when the
-  pin fails.
+  the manifest's path, a file another pin names as its source (however that
+  source is spelled) and a pinned skill's directory, creates its temporary
+  files exclusively, and puts the previous manifest back when the pin fails.
 - **`truecopy verify` checks the part hashes of an MCP pin against its
   manifest.** The gate serves a tool or a server's instructions on the strength
   of the per-part hashes in the lock, and a signature covers the manifest hash
   only. A lock edited to vouch for different instructions, a changed tool or an
   extra tool, with the manifest and its signature left alone, now verifies as
   `drifted`. A part the lock lacks is not an edit.
+- **An entry's kind has to be its source's.** A signed skill relabelled `mcp`
+  in the lock kept its valid signature; `truecopy verify` now reports it as
+  `drifted`, and `truecopy-mcp --name` takes only an entry pinned as an MCP
+  server.
 - **`add --mcp` replaces only an MCP pin.** A server whose name is already
-  pinned as a skill is refused; the name comes from the config.
+  pinned as a skill is refused; the name comes from the config. The check is
+  repeated inside the lock update, so a skill pinned while a capture is being
+  signed is not replaced either.
 - **A config with both `mcpServers` and `servers` is refused**, so an empty map
   cannot hide the servers a client starts from the other.
 - **Launch arguments stay out of the log.** The line that announces a launch

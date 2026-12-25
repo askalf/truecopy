@@ -35,7 +35,7 @@ The launch line itself is not written down: `npx -y <package>` is how most serve
 
 A capture that scans poisoned is refused before its manifest is written. `--force` accepts the findings for exactly those bytes, the same way it does for a file.
 
-A manifest is replaced only together with its pin. If the pin fails after a capture, for example because the signing key does not load, the previous manifest is put back, so the file and the lock never disagree. `add --mcp` does not write through a symlink anywhere on the manifest's path below the working directory, and it does not write over a file that another pin already names as its source; `--manifests <dir>` picks another directory. Replacing a manifest and pinning it is one guarded step per file, so two `add --mcp` runs at once cannot pin one run's hash over the other run's file.
+A manifest is replaced only together with its pin. If the pin fails after a capture, for example because the signing key does not load, the previous manifest is put back, so the file and the lock never disagree. `add --mcp` does not write through a symlink anywhere on the manifest's path below the working directory, and it does not write over a file that another pin already names as its source, or into a pinned skill's directory; `--manifests <dir>` picks another directory. The filesystem is asked whether two paths are one file, so a source spelled through a linked directory or a hard link is still found. Replacing a manifest and pinning it is one guarded step per file, so two `add --mcp` runs at once cannot pin one run's hash over the other run's file, and the checks above are made once more inside the lock update itself, so a pin another command adds in the meantime is not replaced either.
 
 The name a server is pinned under comes from the config, so `add --mcp` replaces nothing but an MCP pin of that name. If a skill is already pinned as `deploy`, a server called `deploy` is refused until you rename it in the config or remove the skill's pin.
 
@@ -88,7 +88,7 @@ becomes
 }
 ```
 
-Only `command` and `args` change. The server's `env`, every other field and every other key in the file are kept, along with the file's indentation and permissions; a config that is a symlink is written through to its target; and a file that does not parse is refused, never replaced. The gate is pinned to the truecopy release that wrote it; run `mcp install` again after an upgrade to move it. Restart the MCP client to pick the change up.
+Only `command` and `args` change. The server's `env`, every other field and every other key in the file are kept, along with the file's indentation and permissions; a config that is a symlink is written through to its target; and a file that does not parse is refused, never replaced. The gate is pinned to the truecopy release that wrote it; run `mcp install` again after an upgrade to move it. A gate already pinned to a later release than the one running the command is left there. Restart the MCP client to pick the change up.
 
 On Windows `npx` is a `.cmd` shim a client cannot start directly, so there the gate is written as `cmd /c npx ...`, as it is on any platform for a server whose own launch already starts with `cmd /c`.
 
@@ -101,7 +101,7 @@ On Windows `npx` is a `.cmd` shim a client cannot start directly, so there the g
 
 `mcp install` is idempotent. A server that is already gated keeps the `--strict` and `--lock` it has, so a re-run after an upgrade never turns a strict gate into a lenient one; `mcp uninstall` gives every gated server its own launch back, and is how a gate is loosened.
 
-The gate runs where the client starts the server, and with no `--lock` it opens the lock in that directory. For a server with a `cwd` of its own that is another directory, so `mcp install` writes the `--lock` such a gate needs, as a path from there: a server with `"cwd": "packages/api"` gets `--lock=../../truecopy.lock`.
+The gate runs where the client starts the server, and with no `--lock` it opens the lock in that directory. For a server with a `cwd` of its own that is another directory, so `mcp install` writes the `--lock` such a gate needs, as a path from there: a server with `"cwd": "packages/api"` gets `--lock=../../truecopy.lock`. Both ends are taken as they physically are, links followed. When the directory a server starts in, or the directory of the lock, is not there on this machine, `mcp install` leaves that server as it is and says why: a `--lock` that was guessed is a gate reading the wrong pins. When what it wrote is not a gate `mcp status` will count, it says that too.
 
 `mcp status` shows where each server stands without starting anything; `mcp status --strict` exits 1 when a stdio server is not both pinned and gated, which makes it a CI check. A server counts as gated when all of this holds:
 
@@ -109,9 +109,11 @@ The gate runs where the client starts the server, and with no `--lock` it opens 
 - Every program on the way (`cmd`, `node`, `npx`, the gate) is a bare name or an absolute path. A relative path such as `./tools/npx` or `./tools/truecopy-mcp` is a file in the working tree, which is whatever the repository's author put there. Paths are read by the rules of the machine `mcp status` runs on: `C:/tools/mcp-cli.mjs` is absolute on Windows, and on Linux it is a file under a directory named `C:` in the checkout, so it does not count there.
 - The gate's flags are `--name`, `--lock` and `--strict`, each at most once and nothing else. `--name=a --name b` is not read at all.
 - The `--name` is the server's own, so the gate enforces this server's pin.
-- The lock the gate opens, from the directory the server starts in, is the lock `mcp status` was pointed at. That directory is followed through symlinks to where it really is; a `cwd` that does not exist on this machine counts as not gated.
+- An `npx` form that names a release names one that checks instructions. Releases up to 0.10.6 pass a server's `instructions` through unread, so a gate pinned to one of them is not counted. It is still a gate `mcp install` moves forward and `mcp uninstall` removes.
+- The entry's `env` does not set a variable that decides what runs as the gate: `PATH`, `NODE_OPTIONS`, `NODE_PATH`, npm's `npm_config_*` settings, or the dynamic loader's `LD_*` and `DYLD_*`. The client hands `env` to the gate as much as to the server behind it.
+- The file the gate opens is the lock `mcp status` was pointed at. Both paths are handed to the filesystem as written, each from its own starting directory (for the gate, the directory the server starts in), and compared as files, so `api/../truecopy.lock` is the parent of wherever `api` leads. A lock, or a `cwd`, that is not there on this machine counts as not gated.
 
-`gated` is a statement about the config. It cannot vouch for the program a machine finds under a bare name: that depends on the machine's `PATH`, and on Windows a bare name is looked up in the current directory first.
+`gated` is a statement about the config. It cannot vouch for the program a machine finds under a bare name: that depends on the machine's `PATH`, and on Windows a bare name is looked up in the current directory first. Nor can it vouch for what `npx` makes of the package name, which depends on the npm settings in force (a project `.npmrc` included) and on a copy already in `node_modules`.
 
 What the gate does with a live server:
 
@@ -131,7 +133,7 @@ A server pinned before truecopy recorded `instructions` has none in its pin, so 
 
 ## Hold the live server to its pin
 
-`truecopy verify` compares each pinned manifest file with the lock. For an MCP pin it also checks that the per-tool and `(instructions)` hashes in the lock are the manifest's own: the gate serves on the strength of those hashes, and a signature covers only the manifest as a whole, so a lock that was edited to vouch for other instructions or an extra tool is reported as `drifted`. `truecopy verify --mcp` also starts each server and compares what it serves now.
+`truecopy verify` compares each pinned manifest file with the lock. For an MCP pin it also checks that the per-tool and `(instructions)` hashes in the lock are the manifest's own: the gate serves on the strength of those hashes, and a signature covers only the manifest as a whole, so a lock that was edited to vouch for other instructions or an extra tool is reported as `drifted`. The same goes for an entry whose kind is not its source's: a signed skill relabelled as an MCP pin keeps a valid signature, and is `drifted` all the same. The gate itself takes only an entry pinned as an MCP server for a server's pin. `truecopy verify --mcp` also starts each server and compares what it serves now.
 
 It runs a command from a config file, so it is strict about which. A server is started only when all of this holds: it is pinned; its lock entry verifies (the manifest file is unchanged, and its signature is trusted where one is recorded or required); that manifest carries a `launchSha256`; and the server's `command`, `args`, `env` and `cwd` in the config still hash to it. Anything else is reported without being started.
 

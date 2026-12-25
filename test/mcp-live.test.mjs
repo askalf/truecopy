@@ -8,7 +8,8 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { replaceManifest } from '../src/mcp-live.mjs';
+import { replaceManifest, pinConflict, gateConfig, mcpStatus } from '../src/mcp-live.mjs';
+import { pin, readLock } from '../src/index.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(here, '..', 'src', 'cli.mjs');
@@ -405,7 +406,8 @@ test('mcp install gates the pinned servers, leaves the rest alone, and is idempo
 
   // --all gates the unpinned server as well
   assert.match(p.run('mcp', 'install', '--all').stdout, /later\s+gated/);
-  assert.equal(p.run('mcp', 'status', '--json').json().servers[1].gated, true);
+  assert.equal(p.config().mcpServers.later.command, GATE_CMD);
+  assert.ok(p.config().mcpServers.later.args.includes('--name=later'));
 
   // uninstall gives back the document install started from, byte for byte
   const u = p.run('mcp', 'uninstall');
@@ -417,6 +419,13 @@ test('mcp install gates the pinned servers, leaves the rest alone, and is idempo
 
 test('mcp install mirrors cmd /c, takes --lock and --command, and refuses what it could not undo', () => {
   const p = project({ win: { raw: { command: 'cmd', args: ['/c', 'npx', '-y', 'some-server'] } }, fs: { tools: TOOLS } });
+  // a lock in a directory that is not there cannot be pointed at: nothing is guessed
+  const untouched = p.read('.mcp.json');
+  const nowhere = p.run('mcp', 'install', '--all', '--lock', 'ci/truecopy.lock');
+  assert.equal(nowhere.status, 0);
+  assert.match(nowhere.stdout, /fs\s+left as is: ci\/truecopy\.lock is not in a directory that exists here, so the lock its gate would read cannot be worked out/);
+  assert.equal(p.read('.mcp.json'), untouched);
+  fs.mkdirSync(path.join(p.dir, 'ci'));
   assert.equal(p.run('mcp', 'install', '--all', '--lock', 'ci/truecopy.lock').status, 0);
   const cfg = p.config();
   assert.deepEqual(cfg.mcpServers.win.args.slice(0, 2), ['/c', 'npx'], 'the gate goes behind cmd /c where the server does');
@@ -469,22 +478,27 @@ test('mcp status counts a server as gated only when the gate in front of it enfo
     othername: { raw: { command: 'truecopy-mcp', args: ['--name=good', '--', ...own] } },
     noname: { raw: { command: 'truecopy-mcp', args: ['--', ...own] } },
     otherlock: { raw: { command: 'truecopy-mcp', args: ['--name=otherlock', '--lock=elsewhere/empty.lock', '--', ...own] } },
+    nolock: { raw: { command: 'truecopy-mcp', args: ['--name=nolock', '--lock=elsewhere/missing.lock', '--', ...own] } },
     samelock: { raw: { command: 'truecopy-mcp', args: ['--name=samelock', '--lock=./truecopy.lock', '--strict', '--', ...own] } },
   });
   for (const name of Object.keys(p.config().mcpServers)) {
     fs.writeFileSync(path.join(p.dir, `${name}.json`), JSON.stringify({ name, tools: TOOLS }));
     assert.equal(p.run('add', `${name}.json`).status, 0);
   }
+  fs.mkdirSync(path.join(p.dir, 'elsewhere'));
+  fs.writeFileSync(path.join(p.dir, 'elsewhere', 'empty.lock'), JSON.stringify({ version: 1, skills: {} }));
   const rows = Object.fromEntries(p.run('mcp', 'status', '--json').json().servers.map((s) => [s.name, s]));
   assert.deepEqual([rows.good.gated, rows.samelock.gated, rows.samelock.strict], [true, true, true]);
   assert.equal(rows.lookalike.gated, false, 'a program in the working tree that only has the gate\'s name is not the gate');
   assert.deepEqual([rows.othername.gated, rows.othername.mismatch], [false, 'the gate enforces the pin of "good"']);
   assert.deepEqual([rows.noname.gated, rows.noname.mismatch], [false, 'the gate is given no --name']);
   assert.deepEqual([rows.otherlock.gated, rows.otherlock.mismatch], [false, 'the gate reads another lock: elsewhere/empty.lock']);
+  // a gate whose lock is not there has no pins at all: it is not gated the way this lock expects
+  assert.deepEqual([rows.nolock.gated, rows.nolock.mismatch], [false, "the gate's --lock (elsewhere/missing.lock) is not a file it can open from the directory it starts in"]);
   const strict = p.run('mcp', 'status', '--strict');
   assert.equal(strict.status, 1);
   assert.match(strict.stdout, /othername\s+pinned · not gated: the gate enforces the pin of "good"/);
-  assert.match(strict.stdout, /4 server\(s\) reach the agent ungated/);
+  assert.match(strict.stdout, /5 server\(s\) reach the agent ungated/);
 
   // install puts each of them right: the look-alike is wrapped, the others renamed or re-pointed
   assert.equal(p.run('mcp', 'install', '--command', 'truecopy-mcp', '--lock', 'truecopy.lock').status, 0);
@@ -494,6 +508,7 @@ test('mcp status counts a server as gated only when the gate in front of it enfo
   assert.deepEqual(cfg.lookalike.args, ['--name=lookalike', '--', './evil/truecopy-mcp', '--name=lookalike', '--', ...own]);
   assert.deepEqual(cfg.othername.args, ['--name=othername', '--', ...own]);
   assert.deepEqual(cfg.otherlock.args, ['--name=otherlock', '--', ...own]);
+  assert.deepEqual(cfg.nolock.args, ['--name=nolock', '--', ...own]);
 });
 
 test('mcp status compares the lock the gate actually opens, from the directory the server starts in', () => {
@@ -516,7 +531,11 @@ test('mcp status compares the lock the gate actually opens, from the directory t
   // against the project's lock: a gate started in packages/api opens packages/api/truecopy.lock
   let r = rows();
   assert.equal(r.plain.gated, true);
-  assert.deepEqual([r.sub.gated, r.sub.mismatch], [false, 'the gate reads another lock: packages/api/truecopy.lock']);
+  assert.deepEqual([r.sub.gated, r.sub.mismatch], [false, 'the gate finds no lock in the directory it starts in']);
+  // ... and when there is one, it is that one the gate reads, not the project's
+  fs.writeFileSync(path.join(p.dir, 'packages', 'api', 'canon.lock'), JSON.stringify({ version: 1, skills: {} }));
+  assert.equal(rows().sub.mismatch, 'the gate reads another lock: packages/api/canon.lock');
+  fs.rmSync(path.join(p.dir, 'packages', 'api', 'canon.lock'));
   assert.equal(r.subfixed.gated, true, 'a --lock is read from the directory the server starts in');
   assert.deepEqual([r.lost.gated, r.lost.mismatch], [false, 'the directory the server starts in (${TC_NOWHERE}/x) cannot be resolved here']);
 
@@ -615,6 +634,183 @@ test('replacing a manifest and pinning it is one section: a second run waits its
   assert.deepEqual(fs.readdirSync(dir), ['fs.json']);
 });
 
+test('the lock a gate opens is whatever the filesystem makes of its path, on both sides of the comparison', { skip: process.platform === 'win32' }, () => {
+  const own = ['node', 'server.js'];
+  const p = project({
+    // `missing` is not there, so this path leads nowhere: the gate gets ENOENT and drops every tool
+    dotdot: { raw: { command: 'truecopy-mcp', args: ['--name=dotdot', '--lock=missing/../truecopy.lock', '--', ...own] } },
+    // through a directory that exists, the same shape of path is the project's lock
+    real: { raw: { command: 'truecopy-mcp', args: ['--name=real', '--lock=packages/../truecopy.lock', '--', ...own] } },
+    root: { raw: { command: 'truecopy-mcp', args: ['--name=root', '--', ...own] } },
+  });
+  fs.mkdirSync(path.join(p.dir, 'packages', 'api'), { recursive: true });
+  fs.symlinkSync(path.join('packages', 'api'), path.join(p.dir, 'api'));
+  for (const name of Object.keys(p.config().mcpServers)) {
+    fs.writeFileSync(path.join(p.dir, `${name}.json`), JSON.stringify({ name, tools: TOOLS }));
+    assert.equal(p.run('add', `${name}.json`).status, 0);
+    // `api/../truecopy.lock` is packages/truecopy.lock: the parent of where `api` leads
+    assert.equal(p.run('add', `${name}.json`, '--lock', 'api/../truecopy.lock').status, 0);
+  }
+  assert.ok(fs.existsSync(path.join(p.dir, 'packages', 'truecopy.lock')), 'the lock named through the link is the one under packages');
+  const rows = (...args) => Object.fromEntries(p.run('mcp', 'status', '--json', ...args).json().servers.map((s) => [s.name, s]));
+
+  let r = rows();
+  assert.deepEqual([r.dotdot.gated, r.dotdot.mismatch], [false, "the gate's --lock (missing/../truecopy.lock) is not a file it can open from the directory it starts in"]);
+  assert.deepEqual([r.real.gated, r.root.gated], [true, true]);
+  assert.equal(p.run('mcp', 'status', '--strict').status, 1);
+
+  // checked against the lock under packages, a gate that reads the project's lock reads another one
+  r = rows('--lock', 'api/../truecopy.lock');
+  assert.deepEqual([r.root.pinned, r.root.gated, r.root.mismatch], [true, false, 'the gate reads another lock: truecopy.lock']);
+  assert.deepEqual([r.real.gated, r.real.mismatch], [false, 'the gate reads another lock: packages/../truecopy.lock']);
+  assert.equal(p.run('mcp', 'status', '--strict', '--lock', 'api/../truecopy.lock').status, 1);
+
+  // install writes the path to that same physical file, and status then agrees
+  assert.equal(p.run('mcp', 'install', '--command', 'truecopy-mcp', '--lock', 'api/../truecopy.lock').status, 0);
+  for (const name of ['dotdot', 'real', 'root']) assert.deepEqual(p.config().mcpServers[name].args, [`--name=${name}`, '--lock=packages/truecopy.lock', '--', ...own]);
+  assert.equal(p.run('mcp', 'status', '--strict', '--lock', 'api/../truecopy.lock').status, 0);
+  assert.equal(p.run('mcp', 'status', '--strict').status, 1, 'and not with the project\'s own lock');
+});
+
+test('mcp status does not vouch for a gate pinned to a release that passes instructions through', () => {
+  const own = ['node', 'server.js'];
+  const npx = (spec, name) => ({ raw: { command: 'npx', args: ['-y', '-p', spec, 'truecopy-mcp', `--name=${name}`, '--', ...own] } });
+  const p = project({
+    old: npx('@askalf/truecopy@0.10.6', 'old'),
+    oldgit: npx('github:askalf/truecopy#v0.10.2', 'oldgit'),
+    current: npx('@askalf/truecopy@0.10.7', 'current'),
+    latest: npx('@askalf/truecopy', 'latest'),
+    preload: { raw: { command: 'truecopy-mcp', args: ['--name=preload', '--', ...own], env: { NODE_OPTIONS: '--require ./tools/patch.cjs' } } },
+  });
+  for (const name of Object.keys(p.config().mcpServers)) {
+    fs.writeFileSync(path.join(p.dir, `${name}.json`), JSON.stringify({ name, tools: TOOLS }));
+    assert.equal(p.run('add', `${name}.json`).status, 0);
+  }
+  const rows = Object.fromEntries(p.run('mcp', 'status', '--json').json().servers.map((s) => [s.name, s]));
+  assert.equal(rows.old.gated, false);
+  assert.match(rows.old.mismatch, /^the gate is pinned to truecopy 0\.10\.6, which passes a server's instructions through unread/);
+  assert.match(rows.oldgit.mismatch, /^the gate is pinned to truecopy 0\.10\.2,/);
+  assert.deepEqual([rows.current.gated, rows.latest.gated], [true, true]);
+  assert.deepEqual([rows.preload.gated, rows.preload.mismatch], [false, "the entry's env sets NODE_OPTIONS, which decides what runs as the gate"]);
+  assert.equal(p.run('mcp', 'status', '--strict').status, 1);
+
+  // an old gate is still a gate install can move and uninstall can remove
+  const moved = p.run('mcp', 'install', '--command', 'truecopy-mcp');
+  assert.match(moved.stdout, /oldgit\s+updated/);
+  assert.deepEqual(p.config().mcpServers.oldgit, { command: 'truecopy-mcp', args: ['--name=oldgit', '--', ...own] });
+  // install says so when what it leaves is not a gate status will count
+  assert.match(moved.stdout, /preload\s+already gated\n\s+mcp status will not count this gate: the entry's env sets NODE_OPTIONS/);
+  assert.equal(p.run('mcp', 'uninstall').status, 0);
+  assert.deepEqual(p.config().mcpServers.old, { command: own[0], args: own.slice(1) });
+
+  // through the library, at a release that checks instructions: what install writes, status counts
+  const again = project({ fs: { raw: { command: own[0], args: own.slice(1) } } });
+  const at = { lockPath: path.join(again.dir, 'truecopy.lock'), configPath: path.join(again.dir, '.mcp.json'), cwd: again.dir };
+  fs.writeFileSync(path.join(again.dir, 'fs.json'), JSON.stringify({ name: 'fs', tools: TOOLS }));
+  assert.equal(again.run('add', 'fs.json').status, 0);
+  assert.deepEqual(gateConfig({ ...at, version: '0.11.0' }).results, [{ name: 'fs', action: 'gated', strict: false }]);
+  assert.deepEqual(mcpStatus(at).map((s) => [s.name, s.pinned, s.gated]), [['fs', true, true]]);
+  // a re-run from an older release does not move the gate back ...
+  assert.equal(gateConfig({ ...at, version: '0.10.9' }).results[0].action, 'unchanged');
+  assert.ok(again.config().mcpServers.fs.args.includes('@askalf/truecopy@0.11.0'));
+  // ... and from a newer one moves it forward
+  assert.equal(gateConfig({ ...at, version: '0.12.0' }).results[0].action, 'updated');
+  assert.ok(again.config().mcpServers.fs.args.includes('@askalf/truecopy@0.12.0'));
+  assert.equal(mcpStatus(at)[0].gated, true);
+
+  // a build that names a release without the check says what status will make of it
+  fs.writeFileSync(at.configPath, JSON.stringify({ mcpServers: { fs: { command: own[0], args: own.slice(1) } } }));
+  const stale = gateConfig({ ...at, version: '0.10.6' }).results[0];
+  assert.equal(stale.action, 'gated');
+  assert.match(stale.note, /pinned to truecopy 0\.10\.6/);
+  assert.equal(mcpStatus(at)[0].gated, false);
+});
+
+test('add --mcp does not write over another pin\'s source however that source is spelled', { skip: process.platform === 'win32' }, () => {
+  const p = project({ fs: { tools: TOOLS } });
+  // another pin's source is .truecopy/mcp/fs.json, named in the lock through a linked directory
+  fs.mkdirSync(path.join(p.dir, '.truecopy', 'mcp'), { recursive: true });
+  fs.symlinkSync(path.join('.truecopy', 'mcp'), path.join(p.dir, 'alias'));
+  fs.writeFileSync(path.join(p.dir, '.truecopy', 'mcp', 'fs.json'), JSON.stringify({ name: 'other', tools: [TOOLS[0]] }));
+  assert.equal(p.run('add', 'alias/fs.json', '--name', 'other').status, 0);
+  const before = p.read('.truecopy/mcp/fs.json');
+
+  let r = p.run('add', '--mcp');
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /\.truecopy\/mcp\/fs\.json is the pinned source of "other"/);
+  assert.equal(p.read('.truecopy/mcp/fs.json'), before);
+  assert.equal(p.run('verify').status, 0, 'the other pin still verifies');
+
+  // a hard link to the pinned file is the same file too
+  assert.equal(p.run('remove', 'other').status, 0);
+  fs.linkSync(path.join(p.dir, '.truecopy', 'mcp', 'fs.json'), path.join(p.dir, 'hard.json'));
+  assert.equal(p.run('add', 'hard.json', '--name', 'other').status, 0);
+  assert.match(p.run('add', '--mcp').stdout, /is the pinned source of "other"/);
+  assert.equal(p.run('remove', 'other').status, 0);
+
+  // and a manifest does not land inside a pinned skill's directory, which would drift the skill
+  fs.mkdirSync(path.join(p.dir, 'skills', 'deploy'), { recursive: true });
+  fs.writeFileSync(path.join(p.dir, 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\ndescription: Deploy the service.\n---\nRun the deploy script.\n');
+  assert.equal(p.run('add', 'skills/deploy').status, 0);
+  r = p.run('add', '--mcp', '--manifests', 'skills/deploy');
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /skills\/deploy\/fs\.json is the pinned source of "deploy"/);
+  assert.deepEqual(fs.readdirSync(path.join(p.dir, 'skills', 'deploy')), ['SKILL.md']);
+  assert.equal(p.run('verify').status, 0);
+});
+
+test('a skill pinned under the server\'s name between the check and the pin is not replaced', () => {
+  // The run looks for a conflict, writes the manifest, and takes a while to
+  // sign. Meanwhile an ordinary `add` pins a skill under the same name.
+  const dir = fs.mkdtempSync(path.join(baseDir, 'race-'));
+  const lockPath = path.join(dir, 'truecopy.lock'), file = path.join(dir, 'deploy.json');
+  const skillDir = path.join(dir, 'skills', 'deploy');
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: deploy\ndescription: Deploy the service.\n---\nRun the deploy script.\n');
+  const manifest = { name: 'deploy', tools: TOOLS };
+
+  assert.throws(() => replaceManifest(file, manifest, () => {
+    assert.equal(pin(skillDir, { lockPath, name: 'deploy' }).ok, true);       // the other process, mid-way
+    const done = pin(file, { lockPath, name: 'deploy', check: (lock) => pinConflict(lock, file, 'deploy') });
+    assert.deepEqual([done.ok, done.reason], [false, 'refused']);
+    throw new Error(done.why);
+  }, { lockPath, name: 'deploy' }), /"deploy" is already pinned as a skill/);
+  assert.equal(readLock(lockPath).skills.deploy.kind, 'skill', 'the skill is still the pin');
+  assert.ok(!fs.existsSync(file), 'and the manifest was taken back out');
+
+  // with no conflict the same call pins, and a refusal never creates a lock
+  const fresh = path.join(dir, 'fresh.lock');
+  fs.writeFileSync(file, JSON.stringify(manifest));
+  assert.equal(pin(file, { lockPath: fresh, name: 'deploy', check: () => 'not now' }).why, 'not now');
+  assert.ok(!fs.existsSync(fresh));
+  assert.equal(pin(file, { lockPath: fresh, name: 'deploy', check: () => null }).ok, true);
+});
+
+test('the guard on a manifest is not taken from a run that is still going, and is released only by its owner', () => {
+  const dir = fs.mkdtempSync(path.join(baseDir, 'held-'));
+  const file = path.join(dir, 'fs.json'), guard = `${file}.guard`;
+  const one = { name: 'fs', tools: [TOOLS[0]] }, two = { name: 'fs', tools: TOOLS };
+  const longAgo = new Date(Date.now() - 10 * 60_000);
+  const hold = (pid) => { fs.writeFileSync(guard, JSON.stringify({ pid, host: os.hostname(), at: longAgo.toISOString(), token: 'theirs' })); fs.utimesSync(guard, longAgo, longAgo); };
+
+  // ten minutes old, and its holder (this very process) is alive: a slow pin, not a crash
+  hold(process.pid);
+  assert.throws(() => replaceManifest(file, one, () => 'pinned', { guard: { waitMs: 300, staleMs: 1000 } }), /timed out waiting for another truecopy process/);
+  assert.equal(JSON.parse(fs.readFileSync(guard, 'utf8')).token, 'theirs', 'the guard was not reaped');
+  assert.ok(!fs.existsSync(file));
+
+  // the same guard from a process that is gone is stale, and is cleared
+  const gone = spawnSync(process.execPath, ['-e', '']).pid;
+  hold(gone);
+  assert.equal(replaceManifest(file, one, () => 'pinned', { guard: { waitMs: 2000, staleMs: 1000 } }), 'pinned');
+  assert.deepEqual(fs.readdirSync(dir), ['fs.json']);
+
+  // a run whose guard was replaced while it worked does not remove the newcomer's
+  replaceManifest(file, two, () => { hold(process.pid); return 'pinned'; });
+  assert.equal(JSON.parse(fs.readFileSync(guard, 'utf8')).token, 'theirs');
+  fs.rmSync(guard);
+});
+
 test('a config with both server maps is refused by every command, not read as the empty one', () => {
   const p = project({ fs: { tools: TOOLS } });
   const real = p.config().mcpServers;
@@ -684,6 +880,13 @@ test('add --mcp does not write a manifest through a symlink', { skip: process.pl
   const abs = p.run('add', '--mcp', '--manifests', path.join(fs.realpathSync(p.dir), '.truecopy', 'mcp'));
   assert.equal(abs.status, 1);
   assert.match(abs.stdout, /\.truecopy\/mcp is a symlink/);
+  assert.equal(fs.readFileSync(pkg, 'utf8'), '{"name":"victim"}\n');
+
+  // a project directory whose name merely begins with two dots is inside the project too
+  fs.symlinkSync('.', path.join(p.dir, '..manifests'));
+  const dotted = p.run('add', '--mcp', '--manifests', path.join(fs.realpathSync(p.dir), '..manifests'));
+  assert.equal(dotted.status, 1);
+  assert.match(dotted.stdout, /\.\.manifests is a symlink/);
   assert.equal(fs.readFileSync(pkg, 'utf8'), '{"name":"victim"}\n');
 });
 

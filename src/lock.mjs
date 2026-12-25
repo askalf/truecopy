@@ -3,7 +3,9 @@
 // (optional) a signature. `verify` re-derives the hash and flags any drift from
 // this file.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 
 // The lock filename was `canon.lock` before the rename. New locks are written as
 // `truecopy.lock`, but an existing `canon.lock` is still read (see resolveLock)
@@ -123,10 +125,22 @@ const guardAge = (g) => {
 // the same deadline as any other wait and then thrown.
 const GUARD_CONTENTION = new Set(['EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
 
+const readGuard = (g) => { try { const j = JSON.parse(fs.readFileSync(g, 'utf8')); return j && typeof j === 'object' ? j : null; } catch { return null; } };
+
+// Whether the process that wrote guard `g` is still running. Only a guard from
+// this machine can be asked; one that cannot be read, or that came from another
+// host, is judged by its age as before.
+function holderIsAlive(g) {
+  const j = readGuard(g);
+  if (!j || j.host !== os.hostname() || !Number.isInteger(j.pid) || j.pid <= 0) return false;
+  try { process.kill(j.pid, 0); return true; }
+  catch (e) { return !!e && e.code === 'EPERM'; }   // it exists, under another user
+}
+
 /** Take the guard for `p`, or throw if someone else holds it too long.
  *  `wx` is create-if-absent in ONE syscall, which is what makes this a lock and
  *  not another race. */
-function acquire(p, { waitMs = GUARD_WAIT_MS, staleMs = GUARD_STALE_MS } = {}) {
+function acquire(p, { waitMs = GUARD_WAIT_MS, staleMs = GUARD_STALE_MS, token = null, spareLiveHolder = false } = {}) {
   const g = GUARD(p);
   const deadline = Date.now() + waitMs;
   const timedOutError = () =>
@@ -141,7 +155,7 @@ function acquire(p, { waitMs = GUARD_WAIT_MS, staleMs = GUARD_STALE_MS } = {}) {
   for (;;) {
     try {
       const fd = fs.openSync(g, 'wx');
-      try { fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() })); } finally { fs.closeSync(fd); }
+      try { fs.writeSync(fd, JSON.stringify({ pid: process.pid, host: os.hostname(), at: new Date().toISOString(), ...(token ? { token } : {}) })); } finally { fs.closeSync(fd); }
       return g;
     } catch (e) {
       if (!GUARD_CONTENTION.has(e.code)) throw e;
@@ -165,6 +179,11 @@ function acquire(p, { waitMs = GUARD_WAIT_MS, staleMs = GUARD_STALE_MS } = {}) {
         // the same sleep as any other wait; retrying without one busy-loops a
         // full core for the whole window on a read-only directory.
         if (timedOut) throw guardSeen ? timedOutError() : lastOpenError;
+      } else if (age > staleMs && spareLiveHolder && holderIsAlive(g)) {
+        // Old, but the process that took it is still running: a long section
+        // (a pin waiting on a key prompt), not a crash. It is waited for like
+        // any other holder, and never reaped from under it.
+        if (timedOut) throw timedOutError();
       } else if (age > staleMs) {
         // Reaping a stale guard is the one path that can loop without ever
         // sleeping, so it needs the same deadline as the others. A directory
@@ -185,9 +204,14 @@ function acquire(p, { waitMs = GUARD_WAIT_MS, staleMs = GUARD_STALE_MS } = {}) {
  *  on files other than the lock (a manifest that is replaced and then pinned).
  *  Not reentrant, like updateLock. */
 export function withGuard(p, fn, opts = {}) {
-  const g = acquire(p, opts);
+  // Unlike the lock's own guard, this one can be held for as long as a pin
+  // takes, signing included. So age alone never makes it stale: a guard whose
+  // holder is still running is waited for, and on the way out a guard is
+  // removed only by the run that wrote it.
+  const token = randomBytes(8).toString('hex');
+  const g = acquire(p, { spareLiveHolder: true, ...opts, token });
   try { return fn(); }
-  finally { try { fs.unlinkSync(g); } catch {} }
+  finally { try { if (readGuard(g)?.token === token) fs.unlinkSync(g); } catch {} }
 }
 
 /** Read the lock, hand it to `mutate`, and write it back — with no other

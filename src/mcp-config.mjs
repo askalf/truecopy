@@ -55,7 +55,42 @@ export function launchesViaCmd(command, args = []) {
 
 // The package, at no version or at a release: `@1.2.3` on npm, `#v1.2.3` on
 // GitHub. Not an arbitrary git ref, which could be a pull request's head.
-const TRUECOPY_PKG = /^(@askalf\/truecopy(@\d+\.\d+\.\d+)?|github:askalf\/truecopy(#v\d+\.\d+\.\d+)?)$/;
+const TRUECOPY_PKG = /^(?:@askalf\/truecopy(?:@(\d+\.\d+\.\d+))?|github:askalf\/truecopy(?:#v(\d+\.\d+\.\d+))?)$/;
+// → { version } for the package (null when none is named), or null for anything else
+const truecopyPkg = (spec) => { const m = TRUECOPY_PKG.exec(spec ?? ''); return m ? { version: m[1] || m[2] || null } : null; };
+
+// Releases up to this one pass a server's `instructions` through unread. A gate
+// pinned to one of them is still a gate `mcp install` can upgrade and
+// `mcp uninstall` can remove, but it is not the gate `mcp status` vouches for.
+const LAST_RELEASE_WITHOUT_INSTRUCTIONS_GATE = '0.10.6';
+const versionParts = (v) => String(v).split('.').map(Number);
+export const newerThan = (a, b) => { const x = versionParts(a), y = versionParts(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; };
+
+/**
+ * Why a gate written this way is not one `mcp status` can vouch for, or null.
+ * `gate` is what unwrapLaunch read; `env` is the entry's own `env` block, which
+ * the client hands to the gate as much as to the server behind it.
+ */
+export function gateConcern(gate, env = {}) {
+  if (gate.version && !newerThan(gate.version, LAST_RELEASE_WITHOUT_INSTRUCTIONS_GATE)) {
+    return `the gate is pinned to truecopy ${gate.version}, which passes a server's instructions through unread (releases after ${LAST_RELEASE_WITHOUT_INSTRUCTIONS_GATE} check them)`;
+  }
+  const redirect = Object.keys(env && typeof env === 'object' ? env : {}).find(redirectsGate);
+  if (redirect) return `the entry's env sets ${redirect}, which decides what runs as the gate`;
+  return null;
+}
+
+// Environment variables that choose which program a launcher finds or what code
+// it loads first. Set in the entry's `env`, they come from whoever wrote the
+// config and apply to the gate itself: PATH picks the `truecopy-mcp`,
+// NODE_OPTIONS can preload a module into it, npm's settings pick the registry
+// npx downloads it from. This covers what the launchers on the way read. It is
+// not a sandbox.
+function redirectsGate(name) {
+  const n = String(name).toUpperCase();
+  return ['PATH', 'PATHEXT', 'COMSPEC', 'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT'].includes(n)
+    || n.startsWith('NPM_CONFIG_') || n.startsWith('DYLD_');
+}
 
 // Where the gate's executable sits in a launch, or -1. Only these forms count,
 // each optionally behind `cmd /c`:
@@ -65,24 +100,31 @@ const TRUECOPY_PKG = /^(@askalf\/truecopy(@\d+\.\d+\.\d+)?|github:askalf\/trueco
 // Anything else is some other program that merely has "truecopy-mcp" among its
 // arguments, and reporting that server as gated would be the gate vouching for a
 // launcher it never looked at.
-function gateIndex(tokens, platform) {
+// → { at, version }: `version` is the release an npx form names, null when the
+//   form names none (the bin on PATH, a checkout, the package at no version).
+function findGate(tokens, platform) {
+  const NONE = { at: -1, version: null };
   let i = 0;
   if (programIs(tokens[0], 'cmd', platform) && /^\/c$/i.test(tokens[1] ?? '')) i = 2;
   const head = tokens[i];
-  if (head === undefined) return -1;
-  if (isGateExe(head, platform) || isGateModule(head, platform)) return i;
-  if (programIs(head, 'node', platform)) return tokens[i + 1] !== undefined && isGateModule(tokens[i + 1], platform) ? i + 1 : -1;
-  if (!programIs(head, 'npx', platform)) return -1;
-  let pkg = false;
+  if (head === undefined) return NONE;
+  if (isGateExe(head, platform) || isGateModule(head, platform)) return { at: i, version: null };
+  if (programIs(head, 'node', platform)) return tokens[i + 1] !== undefined && isGateModule(tokens[i + 1], platform) ? { at: i + 1, version: null } : NONE;
+  if (!programIs(head, 'npx', platform)) return NONE;
+  let pkg = null;
   for (let j = i + 1; j < tokens.length; j++) {
     const a = tokens[j];
     if (a === '-y' || a === '--yes') continue;
-    if (a === '-p' || a === '--package') { if (!TRUECOPY_PKG.test(tokens[++j] ?? '')) return -1; pkg = true; continue; }
-    if (a.startsWith('--package=')) { if (!TRUECOPY_PKG.test(a.slice('--package='.length))) return -1; pkg = true; continue; }
+    const spec = a === '-p' || a === '--package' ? tokens[++j] : a.startsWith('--package=') ? a.slice('--package='.length) : undefined;
+    if (spec !== undefined || a === '-p' || a === '--package') {
+      // one package, named once: with two, which one's bin runs is npx's call
+      if (pkg || !(pkg = truecopyPkg(spec))) return NONE;
+      continue;
+    }
     // npx runs a bin of the package by its name: not a path, not a file.
-    return pkg && /^(truecopy-mcp|canon-mcp)$/.test(a) ? j : -1;
+    return pkg && /^(truecopy-mcp|canon-mcp)$/.test(a) ? { at: j, version: pkg.version } : NONE;
   }
-  return -1;
+  return NONE;
 }
 
 // The gate's flags, read the one way every reader agrees on: `--strict`, and
@@ -108,7 +150,10 @@ function gateFlags(flags) {
  * through the gate.
  * → { wrapped, command, args, gate }
  * `command`/`args` are always the server's OWN launch: for a wrapped entry, what
- * follows the gate's `--`. `gate` holds the wrapper's flags. truecopy-mcp with
+ * follows the gate's `--`. `gate` holds the wrapper's flags, and the release an
+ * npx form names. Being recognised here is what lets `mcp install` upgrade a
+ * wrapper and `mcp uninstall` remove it; whether `mcp status` vouches for it is
+ * a further question (gateConcern). truecopy-mcp with
  * nothing behind it is the standalone server: an ordinary server, not a wrap.
  *
  * This reads how a config is WRITTEN. It cannot tell whether the program found
@@ -118,13 +163,13 @@ function gateFlags(flags) {
 export function unwrapLaunch(command, args = [], { platform = process.platform } = {}) {
   const tokens = [String(command), ...args.map(String)];
   const asIs = { wrapped: false, command: tokens[0], args: tokens.slice(1), gate: null };
-  const at = gateIndex(tokens, platform);
+  const { at, version } = findGate(tokens, platform);
   if (at < 0) return asIs;
   const sep = tokens.indexOf('--', at + 1);
   if (sep < 0 || sep === tokens.length - 1) return asIs;
   const gate = gateFlags(tokens.slice(at + 1, sep));
   if (!gate) return asIs;
-  return { wrapped: true, command: tokens[sep + 1], args: tokens.slice(sep + 2), gate };
+  return { wrapped: true, command: tokens[sep + 1], args: tokens.slice(sep + 2), gate: { ...gate, version } };
 }
 
 /**

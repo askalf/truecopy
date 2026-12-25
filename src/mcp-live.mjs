@@ -6,11 +6,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadSkill, manifestSkill, skillHash } from './skill.mjs';
 import { scanSkill, launchRisk } from './scan.mjs';
-import { readLock, resolveLock, withGuard } from './lock.mjs';
+import { readLock, resolveLock, withGuard, DEFAULT_LOCK, LEGACY_LOCK } from './lock.mjs';
 import { isSigningKeyName, SIGNING_KEY_ENV } from './sign.mjs';
 import { captureServer, buildManifest } from './snapshot.mjs';
 import {
-  readMcpConfig, writeMcpConfig, writeFileAtomic, resolveLaunch, expandVars, wrapLaunch, isGatePrefix, gatePrefix, launchesViaCmd, launchSha256,
+  readMcpConfig, writeMcpConfig, writeFileAtomic, resolveLaunch, expandVars, unwrapLaunch, wrapLaunch, isGatePrefix, gatePrefix, gateConcern, newerThan, launchesViaCmd, launchSha256,
   manifestFileName, DEFAULT_MCP_CONFIG, DEFAULT_MANIFEST_DIR,
 } from './mcp-config.mjs';
 import { partsOf, diffParts, verify } from './index.mjs';
@@ -87,7 +87,7 @@ function refuseSymlinks(file) {
     // The absolute spelling of a place below the working directory is the same
     // place. Anywhere else is somewhere the person typed in full.
     rel = path.relative(process.cwd(), file);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
+    if (!rel || leavesDir(rel)) return;
   }
   let at = '';
   for (const part of path.normalize(rel).split(path.sep)) {
@@ -100,14 +100,24 @@ function refuseSymlinks(file) {
 }
 
 /**
- * The name of another lock entry whose pinned source is `file`, or null.
- * Writing server A's manifest over the file entry B is pinned to would turn B
- * into a drift nobody asked for.
+ * The name of another lock entry that writing `file` would disturb, or null:
+ * one whose pinned source is that file, or a skill whose directory the file
+ * would land in. Writing server A's manifest there would turn B into a drift
+ * nobody asked for.
+ *
+ * The filesystem is asked, not the spelling: a source reached through a linked
+ * directory, a hard link, or another case of the same name on a filesystem
+ * that folds case is still the same file.
  */
 export function manifestOwner(lock, file, name) {
-  const same = path.resolve(file);
+  const dest = whereIs(under(process.cwd(), file));
   for (const [other, entry] of Object.entries(lock.skills || {})) {
-    if (other !== name && entry && typeof entry.source === 'string' && path.resolve(entry.source) === same) return other;
+    if (other === name || !entry || typeof entry.source !== 'string') continue;
+    const src = whereIs(under(process.cwd(), entry.source));
+    // Nothing on disk to ask about one of them: compare them as written.
+    if (!src || !dest) { if (path.resolve(entry.source) === path.resolve(file)) return other; continue; }
+    if (src.real === dest.real || dest.real.startsWith(src.real + path.sep)) return other;
+    try { if (fileId(src.real) === fileId(dest.real)) return other; } catch { /* one of them is not there yet */ }
   }
   return null;
 }
@@ -137,14 +147,21 @@ export function pinConflict(lock, file, name) {
  * The whole sequence (conflict check, replacement, pin, rollback) runs under a
  * guard on the manifest file. The lock's own guard covers the lock update only;
  * without this one, two `add --mcp` runs could interleave so that one run's
- * hash is pinned over the other run's file, and both report success.
+ * hash is pinned over the other run's file, and both report success. The guard
+ * serializes `add --mcp` runs with each other. A plain `add` does not take it,
+ * so `commit` has to look for the conflict once more inside the lock update
+ * itself (pin's `check`).
  */
 export function replaceManifest(file, manifest, commit, { lockPath = null, name = null, guard = {} } = {}) {
   refuseSymlinks(file);
+  const refuseConflict = () => { if (lockPath) { const why = pinConflict(readLock(lockPath), file, name); if (why) throw new Error(why); } };
+  // Looked for before anything is created: a directory or a guard file made
+  // beside another pin's files would be a change to that pin already.
+  refuseConflict();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   // A pin can wait on a keychain prompt, so the section is allowed to be slow.
   return withGuard(file, () => {
-    if (lockPath) { const why = pinConflict(readLock(lockPath), file, name); if (why) throw new Error(why); }
+    refuseConflict();
     let previous = null;
     try { previous = fs.readFileSync(file); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
     writeManifest(file, manifest);
@@ -153,7 +170,7 @@ export function replaceManifest(file, manifest, commit, { lockPath = null, name 
       try { if (previous === null) fs.unlinkSync(file); else writeFileAtomic(file, previous); } catch {}
       throw e;
     }
-  }, { waitMs: 60_000, staleMs: 120_000, ...guard });
+  }, { waitMs: 60_000, ...guard });
 }
 
 // The launch a pin vouches for, read from the pinned manifest itself and only
@@ -218,78 +235,110 @@ export async function verifyLive({ lockPath = resolveLock(), configPath = DEFAUL
   return { ok: !live.some(fails), live };
 }
 
-// A path as the filesystem resolves it, links followed, even when the file itself
-// does not exist yet.
-function realFile(p) {
-  const abs = path.resolve(p);
-  try { return fs.realpathSync(abs); } catch {}
-  try { return path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)); } catch { return abs; }
+// ── Which file a path leads to ──────────────────────────────────────────────
+// A gate is handed `--lock=<path>` and a directory to start in, and the file it
+// reads is whatever the filesystem makes of the two. `api/../truecopy.lock` is
+// the parent of wherever `api` leads, and `missing/../truecopy.lock` is no file
+// at all. So nothing below goes through path.resolve, path.join or
+// path.normalize, which settle `..` on paper: a path is put together as
+// directory + separator + the text as written, and the filesystem follows it.
+const under = (dir, p) => (path.isAbsolute(p) ? p : `${dir}${path.sep}${p}`);
+const physical = (p) => fs.realpathSync.native(p);
+function physicalDir(p) {
+  const real = physical(p);
+  if (!fs.statSync(real).isDirectory()) throw new Error(`${p} is not a directory`);
+  return real;
+}
+// What two paths share exactly when they lead to one file.
+function fileId(p) {
+  const st = fs.statSync(p, { bigint: true });
+  return st.ino ? `${st.dev}:${st.ino}` : physical(p);
+}
+// Whether a relative path climbs out of the directory it is relative to.
+const leavesDir = (rel) => rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+
+// Where a file is, or will be once it is written.
+// → { at, real }: `at` is its name inside the physical directory that holds it,
+//   `real` is the file that name leads to (itself, unless it is a link).
+// → null when the directory is not there, or the name is a link to nothing.
+function whereIs(p) {
+  const cut = Math.max(p.lastIndexOf('/'), path.sep === '\\' ? p.lastIndexOf('\\') : -1);
+  let dir = cut < 0 ? '.' : p.slice(0, cut) || path.sep;
+  if (/^[A-Za-z]:$/.test(dir)) dir += path.sep;
+  const base = p.slice(cut + 1);
+  if (!base || base === '.' || base === '..') return null;
+  let at;
+  try { at = `${physicalDir(dir).replace(/[\\/]$/, '')}${path.sep}${base}`; } catch { return null; }
+  try { return { at, real: physical(at) }; } catch { /* not there, or a link to nothing */ }
+  try { if (fs.lstatSync(at).isSymbolicLink()) return null; } catch { /* not there */ }
+  return { at, real: at };
 }
 
-// Where `rel` leads from the physical directory `from`, followed one component
-// at a time the way the kernel follows it. `..` after a symlink goes to the
-// parent of the link's TARGET, which a lexical resolve gets wrong: with `api`
-// a link to `packages/api`, `api/../x` is `packages/x`, not `x`.
-function follow(from, rel) {
-  const absolute = path.isAbsolute(rel);
-  let at = absolute ? path.parse(rel).root : from;
-  for (const part of (absolute ? rel.slice(at.length) : rel).split(path.sep === '\\' ? /[\\/]+/ : /\/+/)) {
-    if (!part || part === '.') continue;
-    if (part === '..') { at = path.dirname(at); continue; }
-    at = path.join(at, part);
-    try { at = fs.realpathSync(at); } catch { /* not there: nothing below it to follow */ }
-  }
-  return at;
-}
-const isDirectory = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
-
-// The lock the gate in front of a server opens. The gate runs where the client
-// starts the server: the server's `cwd` when the config sets one, else the
-// directory the client was opened in (taken to be the one truecopy runs in). A
-// `--lock` is read from there, and with none the gate opens that directory's
-// default lock. Everything is resolved physically, and a directory that cannot
-// be found here is an answer of its own, never a guess.
-// → { dir, file } or { unknown: why }
-function gateLock(server, lockFlag, { cwd, env }) {
+// The directory the gate in front of a server starts in: where the client
+// starts the server. That is the server's `cwd` when the config sets one, else
+// the directory the client was opened in (taken to be the one truecopy runs
+// in). → { dir } as it physically is, or { unknown: why }. A directory that
+// cannot be found here is an answer of its own, never a guess.
+function gateDir(server, { cwd, env }) {
   let dir;
-  try { dir = fs.realpathSync(cwd); } catch { return { unknown: `the working directory (${cwd}) cannot be resolved` }; }
-  if (server.cwd) {
-    const d = expandVars(server.cwd, { env, cwd });
-    if (d.missing.length) return { unknown: `the directory the server starts in (${server.cwd}) cannot be resolved here` };
-    dir = follow(dir, d.value);
-    if (!isDirectory(dir)) return { unknown: `the directory the server starts in (${server.cwd}) does not exist here` };
-  }
-  if (!lockFlag) return { dir, file: resolveLock(null, dir) };
-  const l = expandVars(lockFlag, { env, cwd });
-  if (l.missing.length) return { unknown: `the gate's --lock (${lockFlag}) cannot be resolved here` };
-  return { dir, file: follow(dir, l.value) };
+  try { dir = physicalDir(cwd); } catch { return { unknown: `the working directory (${cwd}) cannot be resolved` }; }
+  if (!server.cwd) return { dir };
+  const d = expandVars(server.cwd, { env, cwd });
+  if (d.missing.length) return { unknown: `the directory the server starts in (${server.cwd}) cannot be resolved here` };
+  try { return { dir: physicalDir(under(dir, d.value)) }; }
+  catch { return { unknown: `the directory the server starts in (${server.cwd}) does not exist here` }; }
 }
 
-// Whether a wrapped server is gated the way the lock at `lockPath` expects: the
-// gate has to be told this server's name (it then enforces this server's pin and
-// no other), and the lock it opens has to be this one.
+// The lock the gate in front of a server opens, as a path to hand the
+// filesystem: its `--lock` taken from the directory it starts in, or with none,
+// that directory's default lock, found the way resolveLock finds it.
+// → { dir, file } or { unknown: why }
+function gateOpens(server, lockFlag, where) {
+  const g = gateDir(server, where);
+  if (g.unknown) return g;
+  if (lockFlag) {
+    const l = expandVars(lockFlag, where);
+    if (l.missing.length) return { unknown: `the gate's --lock (${lockFlag}) cannot be resolved here` };
+    return { dir: g.dir, file: under(g.dir, l.value) };
+  }
+  const found = [DEFAULT_LOCK, LEGACY_LOCK].map((n) => under(g.dir, n)).find((f) => fs.existsSync(f));
+  return { dir: g.dir, file: found || under(g.dir, DEFAULT_LOCK) };
+}
+
+// Why a wrapped server is not gated the way the lock at `lockPath` expects, or
+// null. The gate has to be told this server's name (it then enforces this
+// server's pin and no other), it has to be a gate that enforces what this
+// release pins, and the file it opens has to be the very lock being checked:
+// both are opened here, each from its own starting directory, and compared as
+// files. A lock that cannot be opened is a mismatch, whichever side it is on.
 function gateMismatch(server, lockPath, where) {
   const { gate } = server;
   if (gate.name !== server.name) return gate.name === null ? 'the gate is given no --name' : `the gate enforces the pin of "${gate.name}"`;
-  const opens = gateLock(server, gate.lock, where);
+  const concern = gateConcern(gate, server.raw && server.raw.env);
+  if (concern) return concern;
+  const opens = gateOpens(server, gate.lock, where);
   if (opens.unknown) return opens.unknown;
-  if (realFile(opens.file) !== realFile(path.resolve(where.cwd, lockPath))) {
-    let from = where.cwd;
-    try { from = fs.realpathSync(where.cwd); } catch {}
-    return `the gate reads another lock: ${gate.lock || path.relative(from, opens.file).replace(/\\/g, '/')}`;
-  }
+  let base, want, got;
+  try { base = physicalDir(where.cwd); want = fileId(under(base, lockPath)); }
+  catch { return `there is no lock at ${lockPath} to hold the gate to`; }
+  try { got = fileId(opens.file); }
+  catch { return gate.lock ? `the gate's --lock (${gate.lock}) is not a file it can open from the directory it starts in` : 'the gate finds no lock in the directory it starts in'; }
+  if (got !== want) return `the gate reads another lock: ${gate.lock || path.relative(base, physical(opens.file)).split(path.sep).join('/')}`;
   return null;
 }
 
-// The `--lock` a gate in front of `server` needs so that it opens `target`: none
-// when the directory it runs in already leads to that lock, else the path from
-// that directory, as it physically is.
-function lockArgFor(server, target, where, { whenUnknown = null } = {}) {
-  const opens = gateLock(server, null, where);
-  if (opens.unknown) return whenUnknown;
-  const want = realFile(path.resolve(where.cwd, target));
-  if (realFile(opens.file) === want) return null;
-  return path.relative(opens.dir, want).replace(/\\/g, '/');
+// The `--lock` a gate in front of `server` needs so that it opens `target`.
+// → { arg }: null when the directory it starts in already leads to that lock,
+//   else the path from that directory to the lock, both as they physically are.
+// → { unknown: why } when either cannot be found here.
+function lockArgFor(server, target, where) {
+  const g = gateDir(server, where);
+  if (g.unknown) return g;
+  const want = whereIs(under(physicalDir(where.cwd), target));
+  if (!want) return { unknown: `${target} is not in a directory that exists here` };
+  const byDefault = whereIs(gateOpens(server, null, where).file);
+  if (byDefault && byDefault.real === want.real) return { arg: null };
+  return { arg: path.relative(g.dir, want.at).split(path.sep).join('/') };
 }
 
 /**
@@ -318,6 +367,8 @@ export function mcpStatus({ lockPath = resolveLock(), configPath = DEFAULT_MCP_C
  * Route the config's stdio servers through truecopy-mcp.
  * → { changed, results: [{ name, action, strict?, reason? }] }
  * action: gated | updated | unchanged | skipped
+ * `note` on a result says why `mcp status` will not count that gate, when it
+ * will not.
  * By default only pinned servers are gated: the gate drops every tool of a
  * server the lock has never heard of, which is right for a lockdown (`all`) and
  * a surprise for anyone still adopting. `prefix` replaces the command that runs
@@ -327,11 +378,14 @@ export function mcpStatus({ lockPath = resolveLock(), configPath = DEFAULT_MCP_C
  * one an existing gate already has; else `lockPath`. The `--lock` is written
  * only when the gate would not find that lock by itself, and as a path from the
  * directory the server starts in, so a server with a `cwd` of its own still
- * reads this project's pins.
+ * reads this project's pins. Both ends are taken as they physically are. When
+ * one of them cannot be found on this machine the server is left as it is,
+ * with the reason: a `--lock` that was guessed is a gate reading the wrong pins.
  *
  * A server that is already gated keeps the `--strict` it has. A re-run after an
- * upgrade moves the gate to the new release; it must not also turn a strict gate
- * into a lenient one because the flag was not typed again. `mcp uninstall` is
+ * upgrade moves the gate to the new release (and leaves alone one already pinned
+ * to a later release); it must not also turn a strict gate into a lenient one
+ * because the flag was not typed again. `mcp uninstall` is
  * how a gate is loosened.
  */
 export function gateConfig({ lockPath = resolveLock(), configPath = DEFAULT_MCP_CONFIG, strict = false, all = false, lock: lockFlag = null, prefix = null, version = null, platform = process.platform, cwd = process.cwd(), env = process.env } = {}) {
@@ -350,16 +404,27 @@ export function gateConfig({ lockPath = resolveLock(), configPath = DEFAULT_MCP_
     if (!pinned && !all && !s.wrapped) { results.push({ name, action: 'skipped', reason: 'not pinned (pin it with `truecopy add --mcp`, or gate it anyway with --all)' }); continue; }
     const keep = s.wrapped ? s.gate : null;
     const isStrict = strict || !!keep?.strict;
+    let lockArg = keep?.lock ?? null;
+    if (lockFlag !== null || lockArg === null) {
+      const found = lockArgFor(s, lockFlag !== null ? lockFlag : lockPath, { cwd, env });
+      if (found.unknown) { results.push({ name, action: 'skipped', reason: `${found.unknown}, so the lock its gate would read cannot be worked out` }); continue; }
+      lockArg = found.arg;
+    }
+    // A gate already pinned to a later release than this one stays there: a
+    // re-run moves a gate forward, never back to whatever ran the command.
+    const release = keep?.version && version && newerThan(keep.version, version) ? keep.version : version;
     const next = wrapLaunch({
-      name, command: s.command, args: s.args, strict: isStrict,
-      lock: lockFlag !== null ? lockArgFor(s, lockFlag, { cwd, env }, { whenUnknown: lockFlag }) : keep?.lock ?? lockArgFor(s, lockPath, { cwd, env }),
+      name, command: s.command, args: s.args, strict: isStrict, lock: lockArg,
       // npx is a .cmd shim on Windows, which a client cannot spawn directly: there
       // the gate goes behind `cmd /c`, as it does wherever the server already does.
-      prefix: prefix || gatePrefix(version, { viaCmd: platform === 'win32' || launchesViaCmd(s.command, s.args) }),
+      prefix: prefix || gatePrefix(release, { viaCmd: platform === 'win32' || launchesViaCmd(s.command, s.args) }),
     });
     const same = s.raw.command === next.command && JSON.stringify(s.raw.args || []) === JSON.stringify(next.args);
     if (!same) { s.raw.command = next.command; s.raw.args = next.args; changed = true; }
-    results.push({ name, action: same ? 'unchanged' : s.wrapped ? 'updated' : 'gated', strict: isStrict });
+    // The gate as it now stands in the config, read back the way status reads it.
+    const written = unwrapLaunch(next.command, next.args, { platform });
+    const note = written.wrapped ? gateConcern(written.gate, s.raw.env) : 'this way of running the gate is not one mcp status recognises on this platform';
+    results.push({ name, action: same ? 'unchanged' : s.wrapped ? 'updated' : 'gated', strict: isStrict, ...(note ? { note } : {}) });
   }
   if (changed) writeMcpConfig(config);
   return { changed, results };

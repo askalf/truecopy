@@ -9,7 +9,7 @@ import { scan, pin, unpin, verify, diff, readLock, resolveLock, ensureKey, keyId
 import { discoverClaudeSkills, discoverClaudePluginSkills, discoverMarketplaceSkills, resolveClaudeSkill } from './claude.mjs';
 import { readMcpConfig, splitCommand, DEFAULT_MCP_CONFIG, DEFAULT_MANIFEST_DIR } from './mcp-config.mjs';
 import { captureServer, buildManifest, DEFAULT_CAPTURE_TIMEOUT_MS } from './snapshot.mjs';
-import { captureConfigServer, scanLaunch, manifestPaths, writeManifest, replaceManifest, verifyLive, mcpStatus, gateConfig, ungateConfig } from './mcp-live.mjs';
+import { captureConfigServer, scanLaunch, manifestPaths, writeManifest, replaceManifest, pinConflict, verifyLive, mcpStatus, gateConfig, ungateConfig } from './mcp-live.mjs';
 
 // This build's version — so `hook install` can PIN the gate command to a git tag
 // (a released version always has one) instead of fetching an unpinned ref at every
@@ -265,9 +265,11 @@ async function addLive({ sign, force }, opts) {
       // The new manifest replaces the old one only together with its pin: if the
       // pin fails (a signing key that does not load), the old file is put back.
       // It replaces nothing but an MCP pin of this name (see pinConflict).
+      // The conflict is looked for twice: before the file is touched, and again
+      // inside the lock update, where nothing can be pinned in between.
       const p = replaceManifest(file, r.manifest, () => {
-        const done = pin(file, { lockPath, sign, force, name: r.name });
-        if (!done.ok) throw new Error(`not pinned: ${done.reason}`);
+        const done = pin(file, { lockPath, sign, force, name: r.name, check: (lock) => pinConflict(lock, file, r.name) });
+        if (!done.ok) throw new Error(done.why || `not pinned: ${done.reason}`);
         return done;
       }, { lockPath, name: r.name });
       out(`${mark.ok} pinned ${c(C.bold, p.name)} ${c(C.dim, p.hash.slice(0, 12))}${c(C.dim, ` · ${r.manifest.tools.length} tools · ${file}`)}${p.signed ? c(C.dim, ' · signed') : ''}`);
@@ -436,6 +438,7 @@ function runMcp() {
     for (const x of r.results) {
       if (x.action === 'skipped') out(c(C.dim, `· ${x.name}  left as is: ${x.reason}`));
       else out(`${mark.ok} ${c(C.bold, x.name)}  ${x.action === 'unchanged' ? 'already gated' : x.action}${x.strict ? ` ${c(C.yel, '(strict)')}` : ''}`);
+      if (x.note) out(c(C.yel, `      mcp status will not count this gate: ${x.note}`));
     }
     out(c(C.dim, r.changed
       ? `   wrote ${configPath}: restart the MCP client to pick it up, and commit it together with ${lockPath}`

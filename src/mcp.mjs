@@ -133,10 +133,15 @@ export function inspectServer(line, state, opts = {}) {
   return { forward: JSON.stringify(gateServerMsg(msg, state, opts)) };
 }
 
-/** Which lock entry governs this server: explicit --name, else the sole MCP entry. */
+/** Which lock entry governs this server: explicit --name, else the sole MCP entry.
+ *  Only an entry pinned as an MCP server counts. A skill of the same name is
+ *  not a server's pin, whatever parts its entry carries. */
 export function pickEntry(lock, name) {
-  if (name) return (lock.skills && lock.skills[name]) || null;
-  const mcp = Object.entries(lock.skills || {}).filter(([, e]) => e.kind === 'mcp');
+  if (name) {
+    const e = lock.skills && Object.hasOwn(lock.skills, name) ? lock.skills[name] : null;
+    return e && e.kind === 'mcp' ? e : null;
+  }
+  const mcp = Object.entries(lock.skills || {}).filter(([, e]) => e && e.kind === 'mcp');
   return mcp.length === 1 ? mcp[0][1] : null;
 }
 

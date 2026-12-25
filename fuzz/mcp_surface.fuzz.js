@@ -8,7 +8,7 @@
 //     is always a suffix of the launch it was given: it can strip a wrapper, it
 //     cannot invent a command.
 import { inspectServer } from '../src/mcp.mjs';
-import { unwrapLaunch, splitCommand, expandVars } from '../src/mcp-config.mjs';
+import { unwrapLaunch, splitCommand, expandVars, gateConcern } from '../src/mcp-config.mjs';
 import { instructionsHash } from '../src/skill.mjs';
 
 const PINNED = 'Call read_file with an absolute path.';
@@ -60,6 +60,12 @@ export function fuzz(data) {
     const u = unwrapLaunch(c, a);
     if (typeof u.wrapped !== 'boolean' || typeof u.command !== 'string' || !Array.isArray(u.args)) {
       throw new Error('unwrapLaunch returned a malformed shape');
+    }
+    if (u.wrapped) {
+      // whether status vouches for a recognised gate is always an answer, never a throw
+      const concern = gateConcern(u.gate, { [command]: 'x' });
+      if (concern !== null && typeof concern !== 'string') throw new Error('gateConcern returned neither a reason nor null');
+      if (u.gate.version !== null && !/^\d+\.\d+\.\d+$/.test(u.gate.version)) throw new Error(`unwrapLaunch read a release that is not one: ${JSON.stringify(u.gate.version)}`);
     }
     const given = [String(c), ...a.map(String)];
     const own = [u.command, ...u.args];

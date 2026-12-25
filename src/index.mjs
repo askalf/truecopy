@@ -63,7 +63,7 @@ export function scan(source) {
 }
 
 /** Pin a vetted skill into the lock. Refuses to pin a flagged skill unless force. */
-export function pin(source, { lockPath = resolveLock(), sign = false, force = false, name } = {}) {
+export function pin(source, { lockPath = resolveLock(), sign = false, force = false, name, check = null } = {}) {
   const skill = loadSkill(source);
   const s = scanSkill(skill);
   if (s.verdict === 'flagged' && !force) return { ok: false, reason: 'flagged', findings: s.findings, skill };
@@ -80,7 +80,17 @@ export function pin(source, { lockPath = resolveLock(), sign = false, force = fa
     parts: partsOf(skill),
     ...(sign ? { sig: signHash(hash), signed: true } : {}),
   };
-  updateLock(lockPath, (lock) => { lock.skills[key] = entry; });
+  // `check(lock)` is a caller's last word on whether this pin may go in: it sees
+  // the lock as it is inside the guard, at the moment of the write, so nothing
+  // another process pinned since the caller last looked can be replaced unseen.
+  // A reason (a string) refuses the pin and leaves the lock untouched.
+  let refused = null;
+  updateLock(lockPath, (lock, ctx) => {
+    refused = check ? check(lock) || null : null;
+    if (refused) return ctx.skip();
+    lock.skills[key] = entry;
+  });
+  if (refused) return { ok: false, reason: 'refused', why: String(refused), skill };
   return { ok: true, name: key, hash, verdict: s.verdict, signed: sign, skill, advisories: s.advisories?.length || 0 };
 }
 
@@ -129,8 +139,15 @@ function verifyOne(name, entry, trust) {
   // parts:null — the default only fills `undefined`, so `k in null` would throw an
   // uncaught TypeError up through verify() (diff() already guards this the same way).
   if (hash !== entry.hash) return { name, status: 'drifted', source: entry.source, ...diffParts(entry.parts || {}, partsOf(skill)) };
-  // The runtime gate serves a tool, or a server's instructions, on the strength
-  // of the part hashes in the lock, and a signature covers `hash` alone. So an
+  // What an entry says it is has to be what its source is. The runtime gate
+  // takes an entry marked `mcp` as a server's pin, and a signature covers `hash`
+  // alone: a signed skill relabelled `mcp` in the lock would keep its valid
+  // signature and hand the gate whatever parts were written beside it.
+  if (typeof entry.kind === 'string' && entry.kind !== skill.kind) {
+    return { name, status: 'drifted', source: entry.source, lockEdited: true, added: [], removed: [], changed: ['(kind)'] };
+  }
+  // The gate serves a tool, or a server's instructions, on the strength of the
+  // part hashes in the lock, which the signature does not cover either. So an
   // MCP entry whose parts are not the manifest's own is an edited lock: the
   // pinned file is intact, but the gate would enforce something nobody pinned.
   if (skill.kind === 'mcp') {
