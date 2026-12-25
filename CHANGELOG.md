@@ -30,7 +30,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   and the file's indentation and permissions. It is idempotent, and a gate that
   is already `--strict` or pointed at a `--lock` stays that way on a re-run;
   `mcp uninstall` restores the original launch, and `mcp status` shows which
-  servers are pinned and gated (`--strict` exits 1 when one is not).
+  servers are pinned and gated (`--strict` exits 1 when one is not). `gated`
+  means the config runs the server through the gate, under its own `--name`,
+  and that the lock the gate opens from the directory the server starts in is
+  the lock being checked; a server with a `cwd` of its own gets the `--lock` it
+  needs.
 - **`truecopy snapshot --name <n> -- <server cmd>`** captures one server from
   its command line, to stdout or `--out <file>`.
 - **The library exports the same pieces**: `captureServer`, `buildManifest`,
@@ -43,7 +47,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   served only when they match the pin; changed, unpinned or poisoned
   instructions are removed from the reply (the session still starts), and under
   `--strict` every tool of that server is blocked. A pin records them as an
-  `(instructions)` part. **A server pinned by an earlier release has no such
+  `(instructions)` part, hashed apart from the way tools are hashed. **A server pinned by an earlier release has no such
   part, so if it sends instructions the gate removes them until it is pinned
   again.** Its tools are still served by the default gate; behind a `--strict`
   gate they are blocked along with the instructions, so pin again (`truecopy
@@ -71,8 +75,25 @@ adheres to [Semantic Versioning](https://semver.org/).
   run by the check. A server that is not pinned, or pinned without a launch, is
   reported and not started.
 - **A tool cannot take the name of a non-tool part.** A pin keeps tool hashes
-  beside `(manifest)` and `(instructions)`; a live tool with one of those names
-  is now always unvetted.
+  beside `(manifest)` and `(instructions)`; a tool with one of those names gets
+  no part at pin time and is always unvetted at run time, so a server cannot
+  pass off a tool's definition as instructions somebody pinned.
+- **The signing key is not handed to a server.** `add --mcp --sign` runs with
+  `CANON_SIGNING_KEY` in its environment; the servers it starts do not inherit
+  it, a config's `env` cannot set it, and `${CANON_SIGNING_KEY}` in a config is
+  an error.
+- **`--strict` holds for the whole session.** Under `truecopy-mcp --strict`, a
+  problem that shows up after a clean tool list (changed instructions, a
+  drifted tool on a later page) takes back the tools already served; they
+  stayed callable before. No later list brings one back.
+- **`add --mcp` writes manifests only where it says.** It refuses a symlink on
+  the manifest's path and a file another pin names as its source, creates its
+  temporary files exclusively, and puts the previous manifest back when the
+  pin fails.
+- **A config with both `mcpServers` and `servers` is refused**, so an empty map
+  cannot hide the servers a client starts from the other.
+- **Launch arguments stay out of the log.** The line that announces a launch
+  names the server and its executable only.
 
 ## [0.10.6] - 2026-11-13
 

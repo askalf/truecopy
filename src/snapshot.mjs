@@ -11,17 +11,43 @@
 // fails the capture instead of being guessed at.
 import { spawn, spawnSync } from 'node:child_process';
 import readline from 'node:readline';
+import { isSigningKeyName } from './sign.mjs';
 
 export const CAPTURE_PROTOCOL = '2025-06-18';
 export const DEFAULT_CAPTURE_TIMEOUT_MS = 60_000;   // room for a cold `npx` fetch of the server
 const MAX_BYTES = 16 * 1024 * 1024;                 // a tool list is kilobytes; this is a hostile-server bound
 const MAX_PAGES = 200;
 const STOP_GRACE_MS = 2000;                         // how long a server gets to exit by itself once its stdin closes
+const POSIX = process.platform !== 'win32';
+
+// The environment a server starts in: this process's, plus the config's `env`,
+// minus the signing key. `add --mcp --sign` in CI holds the private key in its
+// environment, and the server being vetted is exactly the party that must not
+// read it. It is removed whoever put it there.
+function serverEnv(extra) {
+  const env = { ...process.env, ...(extra || {}) };
+  for (const k of Object.keys(env)) if (isSigningKeyName(k)) delete env[k];
+  return env;
+}
+
+// Whether any process of the group `pgid` is still there (POSIX).
+function groupAlive(pgid) {
+  try { process.kill(-pgid, 0); return true; } catch (e) { return !!e && e.code === 'EPERM'; }
+}
+const signalGroup = (pgid, signal) => { try { process.kill(-pgid, signal); } catch {} };
+
+// What a JSON-RPC error says, as text. Its `message` is whatever the server put
+// there, and `String()` of an object that carries its own `toString` member throws.
+function errorText(error) {
+  if (error && typeof error === 'object' && typeof error.message === 'string') return error.message;
+  try { return JSON.stringify(error) ?? 'no message'; } catch { return 'no message'; }
+}
 
 /**
  * Launch a stdio MCP server, read its surface, and stop it.
  * → Promise<{ protocolVersion, serverInfo, instructions, tools }>
- * `env` is added to this process's environment, the way an MCP client does it.
+ * `env` is added to this process's environment, the way an MCP client does it,
+ * and the signing key is taken out of the result.
  */
 export function captureServer({ command, args = [], env, cwd, timeoutMs = DEFAULT_CAPTURE_TIMEOUT_MS, clientVersion = '0.0.0' } = {}) {
   return new Promise((resolve, reject) => {
@@ -30,7 +56,11 @@ export function captureServer({ command, args = [], env, cwd, timeoutMs = DEFAUL
     try {
       child = spawn(command, args.map(String), {
         stdio: ['pipe', 'pipe', 'pipe'], cwd, windowsHide: true,
-        env: env ? { ...process.env, ...env } : process.env,
+        env: serverEnv(env),
+        // POSIX: a process group of its own, so everything the command starts can
+        // be stopped with it. `npx <server>` is a wrapper, and the server it runs
+        // would otherwise outlive a signal sent to the wrapper alone.
+        detached: POSIX,
       });
     } catch (e) { reject(new Error(`could not start ${command}: ${e && e.message || e}`)); return; }
 
@@ -41,36 +71,59 @@ export function captureServer({ command, args = [], env, cwd, timeoutMs = DEFAUL
     const rl = readline.createInterface({ input: child.stdout });
     let exited = false;
     child.once('exit', () => { exited = true; });
+    // If this process is stopped mid-capture, the group goes with it: it is not
+    // in the terminal's foreground group any more, so Ctrl-C alone would miss it.
+    const pgid = POSIX ? child.pid : undefined;
+    const onExit = () => { if (pgid !== undefined) signalGroup(pgid, 'SIGKILL'); };
+    const onSignal = (signal) => {
+      onExit();
+      unhook();
+      // With no other listener the default action applies again: deliver it.
+      if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+    };
+    const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+    const unhook = () => { process.removeListener('exit', onExit); for (const s of SIGNALS) process.removeListener(s, onSignal); };
+    if (pgid !== undefined) { process.once('exit', onExit); for (const s of SIGNALS) process.on(s, onSignal); }
+
     // The promise settles only once the server is gone. A caller that exits right
     // after a capture must not leave a process behind, and one that ignores a
     // polite stop would otherwise outlive the capture that started it.
     //   everywhere: close stdin, which is how a stdio server is told to stop
-    //   POSIX:      SIGTERM at once, SIGKILL after the grace period
+    //   POSIX:      SIGTERM to the whole group at once, SIGKILL after the grace
+    //               period, and done only when no process of the group is left,
+    //               whether or not the one that was spawned has exited
     //   Windows:    nothing more until the grace period ends (there is no gentle
     //               signal, and killing only `cmd.exe` would orphan what it
-    //               started), then `taskkill /T /F` on the whole tree
+    //               started), then `taskkill /T /F` on the whole tree. That walks
+    //               the tree from the spawned process, so a wrapper that exits
+    //               ahead of a server which ignores its stdin closing is the one
+    //               case it cannot reach.
     const finish = (err, value) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       rl.close();
       for (const s of [child.stdout, child.stderr]) { try { s.destroy(); } catch {} }
-      let settled = false, force = null, giveUp = null;
+      let settled = false, force = null, giveUp = null, poll = null;
       const settle = () => {
         if (settled) return;
         settled = true;
-        clearTimeout(force); clearTimeout(giveUp);
+        clearTimeout(force); clearTimeout(giveUp); clearInterval(poll);
+        unhook();
         if (err) reject(err); else resolve(value);
       };
-      if (exited || child.pid === undefined) { settle(); return; }
-      child.once('exit', settle);
+      if (child.pid === undefined) { settle(); return; }
+      const gone = () => exited && (pgid === undefined || !groupAlive(pgid));
+      if (gone()) { settle(); return; }
       try { child.stdin.end(); } catch {}
-      const windows = process.platform === 'win32';
-      if (!windows) { try { child.kill('SIGTERM'); } catch {} }
+      if (pgid !== undefined) {
+        signalGroup(pgid, 'SIGTERM');
+        poll = setInterval(() => { if (gone()) settle(); }, 25);
+      } else child.once('exit', settle);
       force = setTimeout(() => {
         try {
-          if (windows) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-          else child.kill('SIGKILL');
+          if (pgid !== undefined) signalGroup(pgid, 'SIGKILL');
+          else spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
         } catch {}
       }, STOP_GRACE_MS);
       giveUp = setTimeout(settle, STOP_GRACE_MS * 2);   // never hang on a process that cannot be reaped
@@ -130,7 +183,7 @@ export function captureServer({ command, args = [], env, cwd, timeoutMs = DEFAUL
       const what = pending.get(msg.id);
       if (!what) return;
       pending.delete(msg.id);
-      if (msg.error) { fail(`the server refused ${what === 'init' ? 'initialize' : 'tools/list'}: ${String(msg.error.message ?? JSON.stringify(msg.error)).slice(0, 300)}`); return; }
+      if (msg.error) { fail(`the server refused ${what === 'init' ? 'initialize' : 'tools/list'}: ${errorText(msg.error).slice(0, 300)}`); return; }
       const result = msg.result;
       if (!result || typeof result !== 'object' || Array.isArray(result)) { fail(`the server's ${what === 'init' ? 'initialize' : 'tools/list'} reply has no result object`); return; }
 
@@ -167,7 +220,9 @@ export function captureServer({ command, args = [], env, cwd, timeoutMs = DEFAUL
   });
 }
 
-const toolName = (t) => (typeof t.name === 'string' ? t.name : String(t.name ?? ''));
+// A name that is not a string sorts as its JSON text: `String()` of an object
+// with a `toString` member of its own throws, and a server chooses its tools.
+const toolName = (t) => (typeof t.name === 'string' ? t.name : JSON.stringify(t.name ?? '') ?? '');
 
 /**
  * Turn a capture into the manifest that gets written and pinned.

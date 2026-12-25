@@ -50,7 +50,7 @@ export function inspectClient(line, state) {
   // smuggled past tools/list, must not be forwarded and executed.
   if (msg && msg.method === 'tools/call') {
     const name = msg.params?.name;
-    if (!state.listed || !state.allowedNames?.has(name) || state.blocked.has(name)) return { reply: blockReply(msg.id, name) };
+    if (state.revoked || !state.listed || !state.allowedNames?.has(name) || state.blocked.has(name)) return { reply: blockReply(msg.id, name) };
   }
   return { forward: line };
 }
@@ -63,6 +63,16 @@ export function inspectClient(line, state) {
 // the rest of the reply goes on, so the session still starts; under --strict it
 // also blocks every tool, like any other problem. A value that is not a string
 // has no place in the protocol and is removed without a verdict.
+//
+// Under --strict a problem is final for the session (`revoke`): the tools served
+// before it stop being callable, and no later list brings one back. A server
+// chooses the order it sends things in, so "a clean list first, the changed
+// instructions after" must end the same way as the other order.
+function revoke(state) {
+  state.revoked = true;
+  state.allowedNames?.clear();
+}
+
 function gateInstructionsMsg(msg, state, opts) {
   const result = msg && msg.result;
   if (!result || typeof result !== 'object' || Array.isArray(result) || !Object.hasOwn(result, 'instructions')) return;
@@ -72,6 +82,7 @@ function gateInstructionsMsg(msg, state, opts) {
   if (status === 'vetted') return;
   delete result.instructions;
   state.instructionsDropped = true;
+  if (opts.strict) revoke(state);
   opts.onWarn?.(`dropped the server's instructions (${status})`);
 }
 
@@ -84,7 +95,8 @@ function gateServerMsg(msg, state, opts) {
   const isToolsResult = msg && msg.result && Array.isArray(msg.result.tools);
   if (!isToolsResult) return msg;
   const { allowed, report } = gateTools(msg.result.tools, opts.entry);
-  const blockAll = opts.strict && (state.instructionsDropped || report.some((r) => r.status !== 'vetted')); // strict: any problem → block the whole server
+  const blockAll = opts.strict && (state.revoked || state.instructionsDropped || report.some((r) => r.status !== 'vetted')); // strict: any problem → block the whole server
+  if (blockAll) revoke(state);
   for (const r of report) if (r.status !== 'vetted') { state.blocked.add(r.tool); opts.onWarn?.(`${blockAll ? 'strict — blocking all (' : 'dropped '}${r.tool} (${r.status})${blockAll ? ')' : ''}`); }
   const keep = blockAll ? new Set() : allowed;   // allowed is now a Set of hashes
   const kept = msg.result.tools.filter((t) => t && typeof t === 'object' && keep.has(toolHash(t)));
@@ -112,7 +124,12 @@ export function inspectServer(line, state, opts = {}) {
     opts.onWarn?.('dropped an unparseable line from the server (not forwarded)');
     return { drop: true };
   }
-  if (Array.isArray(msg)) return { forward: JSON.stringify(msg.map((m) => gateServerMsg(m, state, opts))) };
+  if (Array.isArray(msg)) {
+    const gated = msg.map((m) => gateServerMsg(m, state, opts));
+    // An element late in the batch can revoke what an earlier one was allowed to list.
+    if (state.revoked) for (const m of gated) if (m && m.result && Array.isArray(m.result.tools)) m.result.tools = [];
+    return { forward: JSON.stringify(gated) };
+  }
   return { forward: JSON.stringify(gateServerMsg(msg, state, opts)) };
 }
 

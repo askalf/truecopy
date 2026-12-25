@@ -1,14 +1,14 @@
 // canon — own your agent skills. Vet (scan), pin (lock + hash), and verify
 // (drift) every skill & MCP server before it runs. The supply-chain gate that
 // pairs with warden's runtime firewall: vet it → contain it.
-import { loadSkill, manifestSkill, skillHash, joinScanText, PIECE_JOIN, INSTRUCTIONS_PART } from './skill.mjs';
+import { loadSkill, manifestSkill, skillHash, joinScanText, PIECE_JOIN, INSTRUCTIONS_PART, RESERVED_PARTS, instructionsHash } from './skill.mjs';
 import { scanSkill, detectionInfo } from './scan.mjs';
 import { readLock, writeLock, updateLock, DEFAULT_LOCK, LEGACY_LOCK, resolveLock } from './lock.mjs';
 import { signHash, verifyHashSig, keyId, ensureKey } from './sign.mjs';
 import { loadTrust, trustedSigner, trustKey, untrustKey, listTrust } from './trust.mjs';
 import { sha256, canonicalJson } from './hash.mjs';
 
-export { loadSkill, manifestSkill, skillHash, joinScanText, PIECE_JOIN, INSTRUCTIONS_PART, scanSkill, detectionInfo, readLock, writeLock, updateLock, DEFAULT_LOCK, LEGACY_LOCK, resolveLock };
+export { loadSkill, manifestSkill, skillHash, joinScanText, PIECE_JOIN, INSTRUCTIONS_PART, instructionsHash, scanSkill, detectionInfo, readLock, writeLock, updateLock, DEFAULT_LOCK, LEGACY_LOCK, resolveLock };
 export { signHash, verifyHashSig, keyId, ensureKey };
 export { loadTrust, trustedSigner, trustKey, untrustKey, listTrust };
 export { captureServer, buildManifest } from './snapshot.mjs';
@@ -21,7 +21,9 @@ export { claudeSkillRoots, discoverClaudeSkills, discoverClaudePluginSkills, dis
 function partsOf(skill) {
   if (skill.kind === 'skill') return Object.fromEntries(skill.files.map((f) => [f.path, f.hash]));
   if (skill.kind === 'mcp') {
-    const parts = Object.fromEntries(skill.tools.map((t, i) => [t.name || `tool[${i}]`, sha256(canonicalJson(t))]));
+    // A tool named like a non-tool part gets no part: its hash must not sit in a
+    // slot that vouches for something else. The gate never serves such a tool.
+    const parts = Object.fromEntries(skill.tools.map((t, i) => [t.name || `tool[${i}]`, sha256(canonicalJson(t))]).filter(([name]) => !RESERVED_PARTS.has(name)));
     // The manifest envelope (name/instructions/command/args/env/url/…) is part of
     // the pinned identity too, so a renamed server or a swapped launch command is
     // an explainable drift, not an invisible one.
@@ -31,7 +33,7 @@ function partsOf(skill) {
     // only hold the live ones to the pin if the lock carries their hash alone:
     // the envelope hash above mixes in the launch fields the gate never sees.
     const instructions = skill.manifestEnvelope?.instructions;
-    if (typeof instructions === 'string' && instructions) parts[INSTRUCTIONS_PART] = sha256(instructions);
+    if (typeof instructions === 'string' && instructions) parts[INSTRUCTIONS_PART] = instructionsHash(instructions);
     return parts;
   }
   return { [skill.name]: sha256(skill.hashInput) };
@@ -80,10 +82,13 @@ export function unpin(name, { lockPath = resolveLock() } = {}) {
 /** Re-derive every pinned skill and classify it against the lock.
  *  Fails CLOSED on a missing or corrupt lock — a present-but-empty lock stays
  *  ok:true (legitimately nothing pinned). */
-export function verify({ lockPath = resolveLock(), trustPath, requireSigned = false } = {}) {
-  let lock;
-  try { lock = readLock(lockPath, { mustExist: true }); }
-  catch (e) { return { ok: false, error: e.message, results: [] }; }
+export function verify({ lockPath = resolveLock(), trustPath, requireSigned = false, lock = null } = {}) {
+  // `lock`: a lock the caller has already read and is about to act on, so what
+  // gets verified and what gets used are the same entries (see verifyLive).
+  if (!lock) {
+    try { lock = readLock(lockPath, { mustExist: true }); }
+    catch (e) { return { ok: false, error: e.message, results: [] }; }
+  }
   const trust = loadTrust({ trustPath });
   const results = Object.entries(lock.skills).map(([name, entry]) => verifyOne(name, entry, trust));
   // Opt-in strict policy: reject any entry that lacks a valid signature from a

@@ -8,8 +8,8 @@
 //     is always a suffix of the launch it was given: it can strip a wrapper, it
 //     cannot invent a command.
 import { inspectServer } from '../src/mcp.mjs';
-import { unwrapLaunch, splitCommand } from '../src/mcp-config.mjs';
-import { sha256 } from '../src/hash.mjs';
+import { unwrapLaunch, splitCommand, expandVars } from '../src/mcp-config.mjs';
+import { instructionsHash } from '../src/skill.mjs';
 
 const PINNED = 'Call read_file with an absolute path.';
 
@@ -20,8 +20,8 @@ export function fuzz(data) {
   const entries = [
     null,
     { verdict: 'clean', parts: null },
-    { verdict: 'clean', parts: { '(instructions)': sha256(PINNED) } },
-    { verdict: 'flagged', parts: Object.assign(Object.create(null), { '(instructions)': sha256(s) }) },
+    { verdict: 'clean', parts: { '(instructions)': instructionsHash(PINNED) } },
+    { verdict: 'flagged', parts: Object.assign(Object.create(null), { '(instructions)': instructionsHash(s) }) },
     { verdict: 'clean', parts: { '(instructions)': s } },
   ];
   let fuzzed;
@@ -46,7 +46,7 @@ export function fuzz(data) {
           const text = res.instructions;
           if (text === '') continue;
           const pinned = entry && entry.parts && typeof entry.parts === 'object' ? entry.parts['(instructions)'] : undefined;
-          if (typeof text !== 'string' || pinned !== sha256(text)) {
+          if (typeof text !== 'string' || pinned !== instructionsHash(text)) {
             throw new Error(`the gate forwarded instructions the lock does not pin: ${JSON.stringify(text).slice(0, 200)}`);
           }
         }
@@ -75,6 +75,10 @@ export function fuzz(data) {
   if (unwrapLaunch(`./${command}`, ['--name=x', '--', 'srv']).wrapped || unwrapLaunch(`x/${command}`, ['--name=x', '--', 'srv']).wrapped) {
     throw new Error(`unwrapLaunch took a relative path for the gate: ${JSON.stringify(command).slice(0, 200)}`);
   }
+  // Config variables: never throws, and what is not a variable comes back as it was.
+  const ex = expandVars(s, { env: { A: '1' }, cwd: '/w' });
+  if (typeof ex.value !== 'string' || !Array.isArray(ex.missing)) throw new Error('expandVars returned a malformed shape');
+  if (!s.includes('${') && ex.value !== s) throw new Error('expandVars changed a string that holds no variable');
   // `mcp install --command` text: never throws, and splits into strings.
   if (splitCommand(s).some((t) => typeof t !== 'string')) throw new Error('splitCommand returned a part that is not a string');
 }

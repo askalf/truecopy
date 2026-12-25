@@ -13,20 +13,26 @@
 // file that does not parse is refused, never replaced.
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { sha256, canonicalJson } from './hash.mjs';
+import { isSigningKeyName } from './sign.mjs';
 
 export const DEFAULT_MCP_CONFIG = '.mcp.json';
 
-// The gate's own executable, however it is reached: the installed bin, a Windows
-// shim of it, or the module run with node from a checkout.
-const GATE_BIN = /^(truecopy-mcp|canon-mcp)(\.(cmd|exe|ps1))?$|^mcp-cli\.mjs$/i;
 const baseName = (t) => String(t).split(/[\\/]/).pop();
 // A bare name is found on PATH and an absolute path is a place on this machine.
 // A relative path with a directory in it (`./tools/truecopy-mcp`) points into the
 // working tree, which for a config that arrived with a repository is whatever
-// that repository's author put there. It is never taken for the gate.
-const bareOrAbsolute = (t) => !/[\\/]/.test(t) || /^([\\/]|[A-Za-z]:[\\/])/.test(t);
-const isGateBin = (t) => GATE_BIN.test(baseName(t)) && bareOrAbsolute(String(t));
+// that repository's author put there. No program on the way to the gate may be
+// named that way: not the gate, and not the cmd, node or npx in front of it.
+const isAbsolute = (t) => /^([\\/]|[A-Za-z]:[\\/])/.test(t);
+const bareOrAbsolute = (t) => !/[\\/]/.test(t) || isAbsolute(t);
+const programIs = (t, name) => new RegExp(`^${name}(\\.(cmd|exe))?$`, 'i').test(baseName(t)) && bareOrAbsolute(t);
+// The gate's own executable: the installed bin (or a Windows shim of it) ...
+const isGateExe = (t) => programIs(t, '(truecopy-mcp|canon-mcp)');
+// ... or the module in a checkout, which is a file and so has to be an absolute
+// path: `node mcp-cli.mjs` runs whatever file of that name is in the directory.
+const isGateModule = (t) => /^mcp-cli\.mjs$/i.test(baseName(t)) && isAbsolute(t);
 
 const isObject = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
 
@@ -39,30 +45,54 @@ export function launchesViaCmd(command, args = []) {
   return /^cmd(\.exe)?$/i.test(baseName(command)) && /^\/c$/i.test(String(args[0] ?? ''));
 }
 
-// What may stand between the start of a launch and the gate's executable for the
-// entry to count as gated: nothing, `node` (a checkout), or npx fetching the
-// truecopy package, each optionally behind `cmd /c`. Anything else is some other
-// program that merely has "truecopy-mcp" among its arguments, and reporting that
-// server as gated would be the gate vouching for a launcher it never looked at.
 // The package, at no version or at a release: `@1.2.3` on npm, `#v1.2.3` on
 // GitHub. Not an arbitrary git ref, which could be a pull request's head.
 const TRUECOPY_PKG = /^(@askalf\/truecopy(@\d+\.\d+\.\d+)?|github:askalf\/truecopy(#v\d+\.\d+\.\d+)?)$/;
-function knownLauncher(before) {
-  let t = before;
-  if (launchesViaCmd(t[0] ?? '', t.slice(1))) t = t.slice(2);
-  if (!t.length) return true;
-  const head = baseName(t[0]).toLowerCase().replace(/\.(cmd|exe)$/, '');
-  if (head === 'node') return t.length === 1 && bareOrAbsolute(t[0]);
-  if (head !== 'npx') return false;
+
+// Where the gate's executable sits in a launch, or -1. Only these forms count,
+// each optionally behind `cmd /c`:
+//   truecopy-mcp ...                              the installed bin
+//   node /abs/path/mcp-cli.mjs ...                a checkout
+//   npx [-y] -p @askalf/truecopy[@x.y.z] truecopy-mcp ...
+// Anything else is some other program that merely has "truecopy-mcp" among its
+// arguments, and reporting that server as gated would be the gate vouching for a
+// launcher it never looked at.
+function gateIndex(tokens) {
+  let i = 0;
+  if (programIs(tokens[0], 'cmd') && /^\/c$/i.test(tokens[1] ?? '')) i = 2;
+  const head = tokens[i];
+  if (head === undefined) return -1;
+  if (isGateExe(head) || isGateModule(head)) return i;
+  if (programIs(head, 'node')) return tokens[i + 1] !== undefined && isGateModule(tokens[i + 1]) ? i + 1 : -1;
+  if (!programIs(head, 'npx')) return -1;
   let pkg = false;
-  for (let i = 1; i < t.length; i++) {
-    const a = t[i];
+  for (let j = i + 1; j < tokens.length; j++) {
+    const a = tokens[j];
     if (a === '-y' || a === '--yes') continue;
-    if (a === '-p' || a === '--package') { if (!TRUECOPY_PKG.test(t[++i] ?? '')) return false; pkg = true; continue; }
-    if (a.startsWith('--package=')) { if (!TRUECOPY_PKG.test(a.slice('--package='.length))) return false; pkg = true; continue; }
-    return false;
+    if (a === '-p' || a === '--package') { if (!TRUECOPY_PKG.test(tokens[++j] ?? '')) return -1; pkg = true; continue; }
+    if (a.startsWith('--package=')) { if (!TRUECOPY_PKG.test(a.slice('--package='.length))) return -1; pkg = true; continue; }
+    // npx runs a bin of the package by its name: not a path, not a file.
+    return pkg && /^(truecopy-mcp|canon-mcp)$/.test(a) ? j : -1;
   }
-  return pkg;
+  return -1;
+}
+
+// The gate's flags, read the one way every reader agrees on: `--strict`, and
+// `--name` and `--lock` with a value, each at most once and nothing else. A
+// launch that says `--name=a --name b` means one thing to this reader and another
+// to truecopy-mcp, so it is not read at all. → { name, lock, strict } or null
+function gateFlags(flags) {
+  const gate = { name: null, lock: null, strict: false };
+  for (let j = 0; j < flags.length; j++) {
+    const f = flags[j];
+    if (f === '--strict') { if (gate.strict) return null; gate.strict = true; continue; }
+    const key = ['name', 'lock'].find((k) => f === `--${k}` || f.startsWith(`--${k}=`));
+    if (!key || gate[key] !== null) return null;
+    const value = f.includes('=') ? f.slice(key.length + 3) : flags[++j];
+    if (value === undefined || value === '' || (!f.includes('=') && value.startsWith('-'))) return null;
+    gate[key] = value;
+  }
+  return gate;
 }
 
 /**
@@ -79,22 +109,23 @@ function knownLauncher(before) {
 export function unwrapLaunch(command, args = []) {
   const tokens = [String(command), ...args.map(String)];
   const asIs = { wrapped: false, command: tokens[0], args: tokens.slice(1), gate: null };
-  const at = tokens.findIndex(isGateBin);
-  if (at < 0 || !knownLauncher(tokens.slice(0, at))) return asIs;
+  const at = gateIndex(tokens);
+  if (at < 0) return asIs;
   const sep = tokens.indexOf('--', at + 1);
   if (sep < 0 || sep === tokens.length - 1) return asIs;
-  const flags = tokens.slice(at + 1, sep);
-  const flag = (name) => {
-    const eq = flags.find((f) => f.startsWith(name + '='));
-    if (eq) return eq.slice(name.length + 1);
-    const i = flags.indexOf(name);
-    return i >= 0 && flags[i + 1] !== undefined && !flags[i + 1].startsWith('--') ? flags[i + 1] : null;
-  };
-  return {
-    wrapped: true,
-    command: tokens[sep + 1], args: tokens.slice(sep + 2),
-    gate: { name: flag('--name'), lock: flag('--lock'), strict: flags.includes('--strict') },
-  };
+  const gate = gateFlags(tokens.slice(at + 1, sep));
+  if (!gate) return asIs;
+  return { wrapped: true, command: tokens[sep + 1], args: tokens.slice(sep + 2), gate };
+}
+
+/**
+ * Whether `prefix` is a way to run the gate that unwrapLaunch will recognise
+ * again, with no flag of its own: `mcp install` adds the flags.
+ */
+export function isGatePrefix(prefix) {
+  if (!Array.isArray(prefix) || !prefix.length) return false;
+  const u = unwrapLaunch(prefix[0], [...prefix.slice(1), '--', 'x']);
+  return u.wrapped && u.gate.name === null && u.gate.lock === null && !u.gate.strict && u.command === 'x' && !u.args.length;
 }
 
 /** The command that runs the gate, pinned to this build's release. */
@@ -137,8 +168,12 @@ export function readMcpConfig(file = DEFAULT_MCP_CONFIG) {
   try { json = JSON.parse(raw); }
   catch (e) { throw new Error(`MCP config ${file} is not valid JSON: ${e.message}`); }
   // `mcpServers` is what Claude Code, Claude Desktop and Cursor write; VS Code calls the same map `servers`.
-  const key = isObject(json) ? ['mcpServers', 'servers'].find((k) => isObject(json[k])) : undefined;
-  if (!key) throw new Error(`MCP config ${file} has no "mcpServers" map`);
+  const maps = isObject(json) ? ['mcpServers', 'servers'].filter((k) => isObject(json[k])) : [];
+  if (!maps.length) throw new Error(`MCP config ${file} has no "mcpServers" map`);
+  // A file with both is read differently by different clients. Picking one here
+  // would let an empty `mcpServers` hide every server VS Code launches from `servers`.
+  if (maps.length > 1) throw new Error(`MCP config ${file} has both "mcpServers" and "servers": a client reads only one of them, and truecopy cannot tell which. Keep the one your client reads`);
+  const key = maps[0];
   const servers = Object.keys(json[key]).map((name) => describeServer(name, json[key][name]));
   return { file, raw, json, key, servers };
 }
@@ -164,22 +199,46 @@ function describeServer(name, raw) {
 // Cursor's and VS Code's, and `${workspaceFolder}` is where the client was opened
 // (here: the directory truecopy runs in). `${input:NAME}` is a value VS Code asks
 // the person for; nothing here can supply it, so it always counts as missing.
-const VAR = /\$\{(?:(env|input):)?([A-Za-z_][A-Za-z0-9_-]*)(?::-([^}]*))?\}/g;
+// So does the signing key: a config cannot ask for it by name.
+const VAR_NAME = /(?:(env|input):)?([A-Za-z_][A-Za-z0-9_-]*)/y;
 
 /** Expand config variables in one string. → { value, missing: [names] } */
 export function expandVars(text, { env = process.env, cwd = process.cwd() } = {}) {
+  const s = String(text);
   const missing = [];
-  const value = String(text).replace(VAR, (whole, scope, name, fallback) => {
-    if (scope === 'input') { missing.push(`input:${name}`); return whole; }
-    if (!scope && name === 'workspaceFolder') return cwd;
+  let value = '', at = 0;
+  // One pass, by hand: every character is looked at a bounded number of times,
+  // whatever the string holds. `${NAME}` or `${NAME:-default}`, default up to the next `}`.
+  for (;;) {
+    const open = s.indexOf('${', at);
+    if (open < 0) break;
+    VAR_NAME.lastIndex = open + 2;
+    const m = VAR_NAME.exec(s);
+    let end = -1, fallback;
+    if (m) {
+      const after = VAR_NAME.lastIndex;
+      if (s[after] === '}') end = after;
+      else if (s.startsWith(':-', after)) {
+        end = s.indexOf('}', after + 2);
+        if (end < 0) break;                      // no `}` left: nothing further can be a variable
+        fallback = s.slice(after + 2, end);
+      }
+    }
+    if (end < 0) { value += s.slice(at, open + 2); at = open + 2; continue; }
+    const [, scope, name] = m;
+    const whole = s.slice(open, end + 1);
+    value += s.slice(at, open);
+    at = end + 1;
+    if (scope === 'input') { missing.push(`input:${name}`); value += whole; continue; }
+    if (isSigningKeyName(name)) { missing.push(name); value += whole; continue; }
+    if (!scope && name === 'workspaceFolder') { value += cwd; continue; }
     // An own property only: `${constructor}` must not expand to a function's source.
     const v = Object.hasOwn(env, name) ? env[name] : undefined;
-    if (v !== undefined && v !== '') return String(v);
-    if (fallback !== undefined) return fallback;
-    missing.push(name);
-    return whole;
-  });
-  return { value, missing };
+    if (v !== undefined && v !== '') value += String(v);
+    else if (fallback !== undefined) value += fallback;
+    else { missing.push(name); value += whole; }
+  }
+  return { value: value + s.slice(at), missing };
 }
 
 /**
@@ -192,7 +251,10 @@ export function resolveLaunch(server, { env = process.env, cwd = process.cwd() }
   const missing = new Set();
   const ex = (s) => { const r = expandVars(s, { env, cwd }); r.missing.forEach((m) => missing.add(m)); return r.value; };
   const childEnv = {};
-  for (const [k, v] of Object.entries(server.env || {})) if (typeof v === 'string') childEnv[k] = ex(v); else if (v !== null && v !== undefined) childEnv[k] = String(v);
+  for (const [k, v] of Object.entries(server.env || {})) {
+    if (isSigningKeyName(k)) continue;           // never set for a server, whatever the config says
+    if (typeof v === 'string') childEnv[k] = ex(v); else if (v !== null && v !== undefined) childEnv[k] = String(v);
+  }
   return {
     command: ex(server.command),
     args: server.args.map(ex),
@@ -232,11 +294,21 @@ export function writeMcpConfig(config) {
   let mode = null;
   try { mode = fs.statSync(target).mode & 0o777; } catch {}
   const body = JSON.stringify(config.json, null, indentOf(config.raw)) + (/\n$/.test(config.raw) ? '\n' : '');
-  const tmp = `${target}.tmp-${process.pid}`;
+  writeFileAtomic(target, body, mode);
+}
+
+/**
+ * Replace `file` in one step: a temp file beside it, then a rename. The temp file
+ * is created exclusively under a name nobody can predict, so a file or link that
+ * is already there is never written through, and only a temp file this call
+ * created is ever removed.
+ */
+export function writeFileAtomic(file, body, mode = null) {
+  const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  fs.writeFileSync(tmp, body, { flag: 'wx', ...(mode === null ? {} : { mode }) });
   try {
-    fs.writeFileSync(tmp, body, mode === null ? undefined : { mode });
     if (mode !== null) fs.chmodSync(tmp, mode);         // the mode option is masked by umask
-    fs.renameSync(tmp, target);
+    fs.renameSync(tmp, file);
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch {}
     throw e;

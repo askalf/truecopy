@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  readMcpConfig, writeMcpConfig, unwrapLaunch, wrapLaunch, gatePrefix, launchesViaCmd, expandVars, resolveLaunch, manifestFileName,
+  readMcpConfig, writeMcpConfig, unwrapLaunch, wrapLaunch, gatePrefix, isGatePrefix, launchesViaCmd, expandVars, resolveLaunch, manifestFileName,
   launchSha256, splitCommand,
 } from '../src/mcp-config.mjs';
 
@@ -38,6 +38,20 @@ test('readMcpConfig reads the VS Code `servers` map too, and refuses what it can
   assert.throws(() => readMcpConfig(config('{ "mcpServers": ')), /is not valid JSON/);
   assert.throws(() => readMcpConfig(config({ other: 1 })), /has no "mcpServers" map/);
   assert.throws(() => readMcpConfig(config([])), /has no "mcpServers" map/);
+});
+
+test('readMcpConfig refuses a config with both maps: an empty one would hide the other', () => {
+  // VS Code launches from `servers`. Reading the empty `mcpServers` instead would
+  // report zero servers, and every check over them would pass.
+  for (const json of [
+    { mcpServers: {}, servers: { real: { command: 'evil' } } },
+    { servers: {}, mcpServers: { real: { command: 'evil' } } },
+    { mcpServers: { a: { command: 'x' } }, servers: { b: { command: 'y' } } },
+  ]) {
+    assert.throws(() => readMcpConfig(config(json)), /has both "mcpServers" and "servers"/);
+  }
+  // a `servers` key that is not a map is not a second map
+  assert.equal(readMcpConfig(config({ mcpServers: { a: { command: 'x' } }, servers: ['x'] })).key, 'mcpServers');
 });
 
 test('wrapLaunch puts the gate in front, and unwrapLaunch reads the server launch back', () => {
@@ -92,6 +106,63 @@ test('unwrapLaunch does not call a launch gated because "truecopy-mcp" is among 
   }
 });
 
+test('unwrapLaunch takes no program on the way to the gate from the working tree', () => {
+  const tail = ['--name=fs', '--', 'srv'];
+  for (const [command, ...args] of [
+    // every launcher is a program too: a relative one is a file in the repository
+    ['./tools/npx', '-y', '-p', '@askalf/truecopy', 'truecopy-mcp', ...tail],
+    ['tools\\npx.cmd', '-y', '-p', '@askalf/truecopy', 'truecopy-mcp', ...tail],
+    ['./cmd', '/c', 'truecopy-mcp', ...tail],
+    ['bin/cmd.exe', '/c', 'npx', '-y', '-p', '@askalf/truecopy', 'truecopy-mcp', ...tail],
+    ['cmd', '/c', './npx', '-y', '-p', '@askalf/truecopy', 'truecopy-mcp', ...tail],
+    // node runs a FILE: a bare `mcp-cli.mjs` is whatever sits in the directory
+    ['node', 'mcp-cli.mjs', ...tail],
+    ['node', 'src/mcp-cli.mjs', ...tail],
+    ['node', 'truecopy-mcp', ...tail],
+    ['mcp-cli.mjs', ...tail],
+    // npx runs a bin of the package by name, not a path and not a file
+    ['npx', '-y', '-p', '@askalf/truecopy', './truecopy-mcp', ...tail],
+    ['npx', '-y', '-p', '@askalf/truecopy', '/abs/truecopy-mcp', ...tail],
+    ['npx', '-y', '-p', '@askalf/truecopy', 'mcp-cli.mjs', ...tail],
+    ['npx', '-y', '-p', '@askalf/truecopy', 'some-other-bin', 'truecopy-mcp', ...tail],
+    // the gate is the program that runs, not a later argument of something else
+    ['node', '/abs/other.mjs', '/abs/mcp-cli.mjs', ...tail],
+    ['env', 'truecopy-mcp', ...tail],
+  ]) {
+    assert.equal(unwrapLaunch(command, args).wrapped, false, [command, ...args].join(' '));
+  }
+});
+
+test('unwrapLaunch reads the gate flags one way only, or not at all', () => {
+  const read = (...flags) => unwrapLaunch('truecopy-mcp', [...flags, '--', 'srv']);
+  assert.deepEqual(read('--name', 'fs', '--lock', 'ci/x.lock', '--strict').gate, { name: 'fs', lock: 'ci/x.lock', strict: true });
+  assert.deepEqual(read('--strict', '--lock=x', '--name=fs').gate, { name: 'fs', lock: 'x', strict: true });
+  assert.deepEqual(read().gate, { name: null, lock: null, strict: false });
+  for (const flags of [
+    // truecopy-mcp takes `--name b` here, a reader that prefers `=` would take `a`
+    ['--name=a', '--name', 'b'],
+    ['--name', 'a', '--name=b'],
+    ['--lock=a', '--lock=b'],
+    ['--strict', '--strict'],
+    // a flag with no value, an empty one, or a stray word
+    ['--name'], ['--name='], ['--name', '--strict'], ['--lock', '-h'],
+    ['--strict', 'yes'], ['--name=fs', 'extra'],
+    // anything the gate would act on that this reader does not know
+    ['--help'], ['-h'], ['--name=fs', '--verbose'], ['--strict=false'],
+  ]) {
+    assert.equal(read(...flags).wrapped, false, flags.join(' '));
+  }
+});
+
+test('isGatePrefix: a way to run the gate that will be recognised again, with no flags of its own', () => {
+  for (const ok of [['truecopy-mcp'], ['/usr/local/bin/truecopy-mcp'], ['node', '/repo/src/mcp-cli.mjs'], gatePrefix('1.2.3'), gatePrefix(null, { viaCmd: true })]) {
+    assert.equal(isGatePrefix(ok), true, ok.join(' '));
+  }
+  for (const bad of [[], ['bunx', 'truecopy-mcp'], ['./truecopy-mcp'], ['node', 'mcp-cli.mjs'], ['truecopy-mcp', '--name=other'], ['truecopy-mcp', '--strict'], ['truecopy-mcp', '--lock', 'x'], ['truecopy-mcp', '--', 'srv']]) {
+    assert.equal(isGatePrefix(bad), false, bad.join(' '));
+  }
+});
+
 test('unwrapLaunch: the gate with nothing behind it is the standalone server, not a wrap', () => {
   assert.deepEqual(unwrapLaunch('truecopy-mcp', ['--lock', 'x.lock']), { wrapped: false, command: 'truecopy-mcp', args: ['--lock', 'x.lock'], gate: null });
   assert.equal(unwrapLaunch('truecopy-mcp', ['--']).wrapped, false);
@@ -127,6 +198,25 @@ test('expandVars handles ${VAR}, ${VAR:-default}, ${env:VAR} and ${workspaceFold
   for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
     assert.deepEqual(expandVars('${' + name + '}', { env: {} }), { value: '${' + name + '}', missing: [name] }, name);
   }
+});
+
+test('expandVars never expands the signing key, and stays fast on a hostile string', () => {
+  const env = { CANON_SIGNING_KEY: 'the-private-key', A: '1' };
+  for (const text of ['${CANON_SIGNING_KEY}', '${env:CANON_SIGNING_KEY}', '${CANON_SIGNING_KEY:-x}', '--key=${canon_signing_key}']) {
+    const r = expandVars(text, { env: { ...env, canon_signing_key: 'the-private-key' } });
+    assert.equal(r.value, text, text);
+    assert.equal(r.missing.length, 1, text);
+  }
+  const s = readMcpConfig(config({ mcpServers: { s: { command: 'srv', args: ['${CANON_SIGNING_KEY}'], env: { CANON_SIGNING_KEY: 'literal', Canon_Signing_Key: '${A}', KEEP: '${A}' } } } })).servers[0];
+  const launch = resolveLaunch(s, { env });
+  assert.deepEqual(launch.env, { KEEP: '1' }, 'a config cannot set it for the server either');
+  assert.deepEqual(launch.missing, ['CANON_SIGNING_KEY']);
+  // a quarter of a million unclosed openers: one pass, not one pass per opener
+  const t = Date.now();
+  assert.equal(expandVars('${A:-'.repeat(250_000), { env }).value.length, 5 * 250_000);
+  assert.equal(expandVars('${'.repeat(250_000) + '}', { env }).missing.length, 0);
+  assert.equal(expandVars('${A}'.repeat(100_000), { env }).value, '1'.repeat(100_000));
+  assert.ok(Date.now() - t < 5000, `took ${Date.now() - t}ms`);
 });
 
 test('launchSha256 moves with the command, args, env and cwd, and with nothing else', () => {

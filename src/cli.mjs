@@ -9,7 +9,7 @@ import { scan, pin, unpin, verify, diff, readLock, resolveLock, ensureKey, keyId
 import { discoverClaudeSkills, discoverClaudePluginSkills, discoverMarketplaceSkills, resolveClaudeSkill } from './claude.mjs';
 import { readMcpConfig, splitCommand, DEFAULT_MCP_CONFIG, DEFAULT_MANIFEST_DIR } from './mcp-config.mjs';
 import { captureServer, buildManifest, DEFAULT_CAPTURE_TIMEOUT_MS } from './snapshot.mjs';
-import { captureConfigServer, scanLaunch, manifestPaths, writeManifest, verifyLive, mcpStatus, gateConfig, ungateConfig } from './mcp-live.mjs';
+import { captureConfigServer, scanLaunch, manifestPaths, writeManifest, replaceManifest, manifestOwner, verifyLive, mcpStatus, gateConfig, ungateConfig } from './mcp-live.mjs';
 
 // This build's version — so `hook install` can PIN the gate command to a git tag
 // (a released version always has one) instead of fetching an unpinned ref at every
@@ -79,7 +79,8 @@ const mcpConfigOpt = () => {
   if (typeof f !== 'string' || !f) throw new UsageError('--mcp-config takes the path of an MCP config file');
   return f;
 };
-const mcpOn = () => !!opt('--mcp', false) || mcpConfigOpt() !== null;
+// The path is read first, so `--mcp --mcp-config` with no value is still an error.
+const mcpOn = () => { const named = mcpConfigOpt() !== null; return named || !!opt('--mcp', false); };
 const mcpConfigPath = () => mcpConfigOpt() || DEFAULT_MCP_CONFIG;
 // Seconds a server gets to list its tools.
 const captureTimeoutMs = () => {
@@ -95,7 +96,9 @@ const liveSetup = () => (mcpOn() ? liveOpts() : (captureTimeoutMs(), null));
 const usageError = (e) => { process.stderr.write(`truecopy: ${e.message}\n`); return 2; };
 // The launch goes to stderr before the server starts: truecopy is about to run
 // a command from a config file, and the person at the terminal should see which.
-const announceLaunch = (server) => process.stderr.write(`truecopy: starting ${server.name}: ${[server.command, ...server.args].join(' ')}\n`);
+// The executable only: arguments are where a stdio bridge carries its
+// authorization header or API key, and this line ends up in CI logs.
+const announceLaunch = (server) => process.stderr.write(`truecopy: starting ${server.name}: ${server.command}${server.args.length ? ` (${server.args.length} argument${server.args.length > 1 ? 's' : ''} not shown)` : ''}\n`);
 const liveOpts = () => ({ timeoutMs: captureTimeoutMs(), clientVersion: PKG_VERSION || '0.0.0', onLaunch: announceLaunch });
 
 const tty = process.stdout.isTTY;
@@ -259,8 +262,15 @@ async function addLive({ sign, force }, opts) {
       continue;
     }
     try {
-      writeManifest(file, r.manifest);
-      const p = pin(file, { lockPath, sign, force, name: r.name });
+      const owner = manifestOwner(readLock(lockPath), file, r.name);
+      if (owner) throw new Error(`${file} is the pinned source of "${owner}": writing this server's manifest there would turn that pin into a drift. Choose another directory with --manifests`);
+      // The new manifest replaces the old one only together with its pin: if the
+      // pin fails (a signing key that does not load), the old file is put back.
+      const p = replaceManifest(file, r.manifest, () => {
+        const done = pin(file, { lockPath, sign, force, name: r.name });
+        if (!done.ok) throw new Error(`not pinned: ${done.reason}`);
+        return done;
+      });
       out(`${mark.ok} pinned ${c(C.bold, p.name)} ${c(C.dim, p.hash.slice(0, 12))}${c(C.dim, ` · ${r.manifest.tools.length} tools · ${file}`)}${p.signed ? c(C.dim, ' · signed') : ''}`);
     } catch (e) { out(`${c(C.red, '✗')} ${r.name}: ${e.message}`); bad++; }
   }
@@ -288,10 +298,10 @@ async function runAdd() {
 // `verify --mcp`: the lock check above compares each pinned manifest FILE with
 // the lock. This compares each live SERVER with it, which is where a silent
 // upstream update shows. Reported after the lock rows, in a section of its own.
-async function liveCheck(opts, results) {
-  // The lock check has just run; a server whose entry failed it is not started.
-  const verified = new Map(results.map((r) => [r.name, r.status]));
-  try { return await verifyLive({ lockPath, configPath: mcpConfigPath(), strict: !!opt('--strict', false), verified, ...opts }); }
+async function liveCheck(opts) {
+  // A server whose lock entry fails the check above is not started. verifyLive
+  // runs that check again itself, on the lock it then acts on.
+  try { return await verifyLive({ lockPath, configPath: mcpConfigPath(), strict: !!opt('--strict', false), trustPath: optTrust(), requireSigned: !!opt('--require-signed', false), ...opts }); }
   catch (e) { return { ok: false, live: [], error: e.message }; }
 }
 
@@ -318,7 +328,7 @@ async function runVerify() {
   try { liveOn = liveSetup(); } catch (e) { if (e instanceof UsageError) return usageError(e); throw e; }
   const { ok, results, error } = verify({ lockPath, trustPath: optTrust(), requireSigned: !!opt('--require-signed', false) });
   // A lock that cannot be read fails closed before any server is started.
-  const live = liveOn && error === undefined ? await liveCheck(liveOn, results) : null;
+  const live = liveOn && error === undefined ? await liveCheck(liveOn) : null;
   const allOk = ok && (!live || live.ok);
   // the library return IS the documented shape — emit it verbatim (incl. `error`
   // for a missing/corrupt lock, which keeps failing closed with exit 1)
@@ -374,7 +384,13 @@ async function runSnapshot() {
   try { capture = await captureServer({ command: post[0], args: post.slice(1), timeoutMs, clientVersion: PKG_VERSION || '0.0.0' }); }
   catch (e) { return fail(e.message); }
   const manifest = buildManifest({ name, capture });
-  if (typeof outFile !== 'string') { out(JSON.stringify(manifest, null, 2)); return 0; }
+  // To stdout the manifest IS the output, and the caller exits as soon as this
+  // returns: wait until a pipe has taken all of it, or a large tool list is cut
+  // short and what the reader gets is not JSON.
+  if (typeof outFile !== 'string') {
+    await new Promise((resolve) => process.stdout.write(JSON.stringify(manifest, null, 2) + '\n', resolve));
+    return 0;
+  }
   try { writeManifest(outFile, manifest); } catch (e) { return fail(e.message); }
   out(`${mark.ok} captured ${c(C.bold, name)} ${c(C.dim, `${manifest.tools.length} tools${manifest.instructions ? ' · instructions' : ''} · ${outFile}`)}`);
   return 0;

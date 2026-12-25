@@ -3,7 +3,10 @@
 // request, so a test changes what "upstream" serves by rewriting that file:
 //   node _stub-mcp-live.mjs <state.json> [<marker file>]
 // state: { instructions, tools, pageSize, noise, noToolsCapability, exitOnStart,
-//          silent, listError, ping, initError, endless, stubborn, pidFile }
+//          silent, listError, ping, initError, endless, stubborn, pidFile, envFile }
+// `listError` that is not a string is sent as the error's `message` as it is.
+// `envFile` is where the stub writes the environment variables it was started
+// with, so a test can check what a server gets to read.
 // `stubborn` ignores SIGTERM and stays alive after stdin closes; `pidFile` is
 // where the stub writes its pid, so a test can check it is really gone.
 // The marker file, when given, is created at start: proof the stub was launched.
@@ -16,6 +19,7 @@ if (marker) fs.writeFileSync(marker, 'started');
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 
 if (state().pidFile) fs.writeFileSync(state().pidFile, String(process.pid));
+if (state().envFile) fs.writeFileSync(state().envFile, JSON.stringify(process.env));
 if (state().stubborn) { process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); }
 if (state().exitOnStart) { process.stderr.write('stub: MISSING_API_KEY is not set\n'); process.exit(3); }
 

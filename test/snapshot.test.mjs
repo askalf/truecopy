@@ -9,6 +9,7 @@ import { manifestSkill, skillHash, loadSkill } from '../src/index.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const STUB = path.join(here, '..', 'support', '_stub-mcp-live.mjs');
+const WRAPPER = path.join(here, '..', 'support', '_stub-mcp-wrapper.mjs');
 const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'truecopy-snapshot-'));
 const TOOLS = [
   { name: 'read_file', description: 'Read a file.', inputSchema: { type: 'object' } },
@@ -64,6 +65,48 @@ test('captureServer gives up on a server that never answers', async () => {
 test('captureServer reports a refused initialize or tools/list', async () => {
   await assert.rejects(capture({ initError: 'bad client' }), /refused initialize: bad client/);
   await assert.rejects(capture({ listError: 'no tools for you' }), /refused tools\/list: no tools for you/);
+});
+
+test('captureServer survives an error whose message is not text', async () => {
+  // String() of an object with a `toString` member of its own throws; from a
+  // 'line' handler that would take the whole process down.
+  await assert.rejects(capture({ listError: { toString: 1 } }), /refused tools\/list: \{"code":-32603,"message":\{"toString":1\}\}/);
+  await assert.rejects(capture({ initError: ['not', 'text'] }), /refused initialize: /);
+  // and a tool whose name is such an object still sorts
+  const odd = { name: { toString: 1 }, description: 'x' };
+  const m = buildManifest({ name: 's', capture: { tools: [TOOLS[0], odd, TOOLS[1]], instructions: null } });
+  assert.equal(m.tools.length, 3);
+});
+
+test('captureServer never hands the signing key to the server it starts', async () => {
+  const seen = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const before = process.env.CANON_SIGNING_KEY;
+  process.env.CANON_SIGNING_KEY = 'the-private-key';
+  try {
+    // inherited from this process, as `add --mcp --sign` in CI has it
+    const a = path.join(baseDir, 'env-a.json');
+    await capture({ tools: TOOLS, envFile: a });
+    assert.ok(!('CANON_SIGNING_KEY' in seen(a)), 'not inherited');
+    assert.ok(!JSON.stringify(seen(a)).includes('the-private-key'));
+    // and not when the config's own env names it, in any letter case
+    const b = path.join(baseDir, 'env-b.json');
+    await capture({ tools: TOOLS, envFile: b }, { env: { CANON_SIGNING_KEY: 'from-config', canon_signing_key: 'lower', OTHER: 'kept' } });
+    assert.ok(!Object.keys(seen(b)).some((k) => k.toUpperCase() === 'CANON_SIGNING_KEY'));
+    assert.equal(seen(b).OTHER, 'kept', 'the rest of the env still reaches the server');
+  } finally {
+    if (before === undefined) delete process.env.CANON_SIGNING_KEY; else process.env.CANON_SIGNING_KEY = before;
+  }
+});
+
+test('captureServer stops the server behind a launcher that exits first', { skip: process.platform === 'win32' }, async () => {
+  // `npx <server>` is a wrapper: the process that was spawned is not the server.
+  // This one exits on the first signal and leaves a server that ignores both
+  // SIGTERM and its stdin closing.
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const pidFile = path.join(baseDir, 'behind-wrapper.pid');
+  const r = await captureServer({ command: process.execPath, args: [WRAPPER, ...stub({ tools: TOOLS, pidFile, stubborn: true }).slice(1)], timeoutMs: 15_000 });
+  assert.equal(r.tools.length, 3);
+  assert.equal(alive(Number(fs.readFileSync(pidFile, 'utf8'))), false, 'the server the wrapper started is gone when the capture resolves');
 });
 
 test('captureServer refuses instructions that are not a string, as the gate does', async () => {

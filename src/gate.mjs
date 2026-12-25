@@ -4,15 +4,9 @@
 // agent. This is the runtime half of canon: vet (scan/add) → pin → ENFORCE.
 import { sha256, canonicalJson } from './hash.mjs';
 import { scanSkill } from './scan.mjs';
-import { INSTRUCTIONS_PART } from './skill.mjs';
+import { INSTRUCTIONS_PART, RESERVED_PARTS, instructionsHash } from './skill.mjs';
 
 export const toolHash = (t) => sha256(canonicalJson(t));   // export it for mcp.mjs
-
-// Lock parts that are not tools: the manifest's own fields and the server's
-// instructions. They share one map with the per-tool hashes, so a tool that
-// took one of these names would be compared with a hash that was never a
-// tool's. No such tool is ever vetted.
-const RESERVED_PARTS = new Set(['(manifest)', INSTRUCTIONS_PART]);
 
 /**
  * → { report: [{ tool, hash, status }], allowed: Set<contentHash> }
@@ -46,6 +40,9 @@ export function gateTools(tools = [], entry = null) {
       poisoned.has(t.name) && !acceptedFinding(t, h) ? 'poisoned' // injection/exfil in name/desc/schema — never serve
         : !entry ? 'unpinned'                  // this server isn't in the lock at all
           : nameCounts[t.name] > 1 ? 'drifted' // duplicate name → not trustworthy by name
+            // `(manifest)` and `(instructions)` share the parts map with the tool
+            // hashes; a tool by one of those names would be compared with a hash
+            // that was never a tool's.
             : RESERVED_PARTS.has(t.name) ? 'unvetted'     // the name of a non-tool part: never a pinned tool
             : !Object.hasOwn(parts, t.name) ? 'unvetted'  // a tool you never pinned (e.g. silently added)
               : parts[t.name] !== h ? 'drifted' // pinned, but its definition changed
@@ -66,7 +63,7 @@ export function gateTools(tools = [], entry = null) {
 export function gateInstructions(text, entry = null) {
   const parts = (entry && entry.parts && typeof entry.parts === 'object') ? entry.parts : {};
   const pinned = Object.hasOwn(parts, INSTRUCTIONS_PART) ? parts[INSTRUCTIONS_PART] : null;
-  const h = sha256(text);
+  const h = instructionsHash(text);
   const flagged = scanSkill({ scanTargets: [{ name: INSTRUCTIONS_PART, description: text }] }).findings.length > 0;
   // A --force pin accepted the findings for exactly the pinned text, as it does for a tool.
   const accepted = !!entry && entry.verdict === 'flagged' && pinned === h;

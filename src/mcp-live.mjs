@@ -7,9 +7,10 @@ import path from 'node:path';
 import { loadSkill, manifestSkill, skillHash } from './skill.mjs';
 import { scanSkill, launchRisk } from './scan.mjs';
 import { readLock, resolveLock } from './lock.mjs';
+import { isSigningKeyName, SIGNING_KEY_ENV } from './sign.mjs';
 import { captureServer, buildManifest } from './snapshot.mjs';
 import {
-  readMcpConfig, writeMcpConfig, resolveLaunch, wrapLaunch, unwrapLaunch, gatePrefix, launchesViaCmd, launchSha256,
+  readMcpConfig, writeMcpConfig, writeFileAtomic, resolveLaunch, expandVars, wrapLaunch, isGatePrefix, gatePrefix, launchesViaCmd, launchSha256,
   manifestFileName, DEFAULT_MCP_CONFIG, DEFAULT_MANIFEST_DIR,
 } from './mcp-config.mjs';
 import { partsOf, diffParts, verify } from './index.mjs';
@@ -50,13 +51,15 @@ export async function captureConfigServer(server, { source, timeoutMs, clientVer
     const pre = scanLaunch(name, command, args);
     if (pre.blocked) return { name, status: 'flagged', findings: pre.findings };
   }
+  if (launch.missing.some(isSigningKeyName)) return { name, status: 'error', error: `the config asks for \${${SIGNING_KEY_ENV}}: truecopy does not hand its signing key to a server` };
   if (launch.missing.length) return { name, status: 'error', error: `the config needs ${launch.missing.map((m) => '${' + m + '}').join(', ')}, which ${launch.missing.length > 1 ? 'are' : 'is'} not set here` };
   onLaunch?.(server);
-  let capture;
-  try { capture = await captureServer({ command: launch.command, args: launch.args, env: launch.env, cwd: launch.cwd, timeoutMs, clientVersion }); }
-  catch (e) { return { name, status: 'error', error: e && e.message || String(e) }; }
-  const manifest = buildManifest({ name, capture, launchSha256: launchSha256(server) });
-  return { name, status: 'captured', manifest, skill: manifestSkill(manifest, source || name) };
+  try {
+    const capture = await captureServer({ command: launch.command, args: launch.args, env: launch.env, cwd: launch.cwd, timeoutMs, clientVersion });
+    // Building the manifest reads what the server sent, so it fails the same way.
+    const manifest = buildManifest({ name, capture, launchSha256: launchSha256(server) });
+    return { name, status: 'captured', manifest, skill: manifestSkill(manifest, source || name) };
+  } catch (e) { return { name, status: 'error', error: e && e.message || String(e) }; }
 }
 
 /** Where each server's manifest is written: one file per server under `dir`. */
@@ -70,12 +73,53 @@ export function manifestPaths(servers, dir = DEFAULT_MANIFEST_DIR) {
 /** Write a manifest in one step, creating its directory. */
 export function writeManifest(file, manifest) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${process.pid}`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2) + '\n');
-    fs.renameSync(tmp, file);
-  } catch (e) {
-    try { fs.unlinkSync(tmp); } catch {}
+  writeFileAtomic(file, JSON.stringify(manifest, null, 2) + '\n');
+}
+
+// A manifest path that `add --mcp` builds from a directory in the repository and
+// a server name must stay where it points. A repository can ship `.truecopy/mcp`
+// as a link to its own root and name a server `package`: the write would then
+// replace `package.json`. So no component below the working directory may be a
+// symlink, and neither may the file itself.
+function refuseSymlinks(file) {
+  if (path.isAbsolute(file)) return;             // a place the person typed in full
+  let at = '';
+  for (const part of path.normalize(file).split(path.sep)) {
+    at = at ? path.join(at, part) : part;
+    if (part === '..' || part === '.') continue;
+    let st;
+    try { st = fs.lstatSync(at); } catch { return; }   // not there yet: nothing below it either
+    if (st.isSymbolicLink()) throw new Error(`${at.replace(/\\/g, '/')} is a symlink: refusing to write a manifest through it`);
+  }
+}
+
+/**
+ * The name of another lock entry whose pinned source is `file`, or null.
+ * Writing server A's manifest over the file entry B is pinned to would turn B
+ * into a drift nobody asked for.
+ */
+export function manifestOwner(lock, file, name) {
+  const same = path.resolve(file);
+  for (const [other, entry] of Object.entries(lock.skills || {})) {
+    if (other !== name && entry && typeof entry.source === 'string' && path.resolve(entry.source) === same) return other;
+  }
+  return null;
+}
+
+/**
+ * Put a newly captured manifest in place and run `commit` (the pin). If the pin
+ * does not go through, the file is put back the way it was: a signing key that
+ * failed to load must not leave a new manifest beside a lock that still pins the
+ * old one. → whatever `commit` returns
+ */
+export function replaceManifest(file, manifest, commit) {
+  refuseSymlinks(file);
+  let previous = null;
+  try { previous = fs.readFileSync(file); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+  writeManifest(file, manifest);
+  try { return commit(); }
+  catch (e) {
+    try { if (previous === null) fs.unlinkSync(file); else writeFileAtomic(file, previous); } catch {}
     throw e;
   }
 }
@@ -107,11 +151,13 @@ function pinnedLaunch(entry) {
  * `drifted` with `(launch)` named; a server with no pinned launch is `unpinned`.
  * `unpinned` fails only under `strict`; `skipped` never fails.
  */
-export async function verifyLive({ lockPath = resolveLock(), configPath = DEFAULT_MCP_CONFIG, strict = false, trustPath, requireSigned = false, verified = null, timeoutMs, clientVersion, onLaunch } = {}) {
+export async function verifyLive({ lockPath = resolveLock(), configPath = DEFAULT_MCP_CONFIG, strict = false, trustPath, requireSigned = false, timeoutMs, clientVersion, onLaunch } = {}) {
   const lock = readLock(lockPath, { mustExist: true });
   const { servers } = readMcpConfig(configPath);
-  // Which lock entries verify. The CLI has just run this check and passes its result in.
-  const lockStatus = verified || new Map(verify({ lockPath, trustPath, requireSigned }).results.map((r) => [r.name, r.status]));
+  // Which lock entries verify: checked here, on the very entries used below, so
+  // a lock that is rewritten while this runs cannot have one version verified
+  // and another acted on.
+  const lockStatus = new Map(verify({ lock, trustPath, requireSigned }).results.map((r) => [r.name, r.status]));
   const live = [];
   for (const server of servers) {
     const { name } = server;
@@ -140,14 +186,52 @@ export async function verifyLive({ lockPath = resolveLock(), configPath = DEFAUL
   return { ok: !live.some(fails), live };
 }
 
+// A path as the filesystem resolves it, links followed, even when the file itself
+// does not exist yet.
+function realFile(p) {
+  const abs = path.resolve(p);
+  try { return fs.realpathSync(abs); } catch {}
+  try { return path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)); } catch { return abs; }
+}
+
+// The lock the gate in front of a server opens. The gate runs where the client
+// starts the server: the server's `cwd` when the config sets one, else the
+// directory the client was opened in (taken to be the one truecopy runs in). A
+// `--lock` is read from there, and with none the gate opens that directory's
+// default lock. → { file } or { unknown: why }
+function gateLock(server, lockFlag, { cwd = process.cwd(), env = process.env } = {}) {
+  let dir = cwd;
+  if (server.cwd) {
+    const d = expandVars(server.cwd, { env, cwd });
+    if (d.missing.length) return { unknown: `the directory the server starts in (${server.cwd}) cannot be resolved here` };
+    dir = path.resolve(cwd, d.value);
+  }
+  if (!lockFlag) return { dir, file: resolveLock(null, dir) };
+  const l = expandVars(lockFlag, { env, cwd });
+  if (l.missing.length) return { unknown: `the gate's --lock (${lockFlag}) cannot be resolved here` };
+  return { dir, file: path.resolve(dir, l.value) };
+}
+
 // Whether a wrapped server is gated the way the lock at `lockPath` expects: the
 // gate has to be told this server's name (it then enforces this server's pin and
-// no other), and when it is pointed at a lock, that has to be this one.
-function gateMismatch(server, lockPath) {
+// no other), and the lock it opens has to be this one.
+function gateMismatch(server, lockPath, where) {
   const { gate } = server;
   if (gate.name !== server.name) return gate.name === null ? 'the gate is given no --name' : `the gate enforces the pin of "${gate.name}"`;
-  if (gate.lock && path.resolve(gate.lock) !== path.resolve(lockPath)) return `the gate reads another lock: ${gate.lock}`;
+  const opens = gateLock(server, gate.lock, where);
+  if (opens.unknown) return opens.unknown;
+  if (realFile(opens.file) !== realFile(lockPath)) return `the gate reads another lock: ${gate.lock || path.relative(where?.cwd || process.cwd(), opens.file).replace(/\\/g, '/')}`;
   return null;
+}
+
+// The `--lock` a gate in front of `server` needs so that it opens `target`: none
+// when the directory it runs in already leads to that lock, else the path from
+// there.
+function lockArgFor(server, target, where, { whenUnknown = null } = {}) {
+  const opens = gateLock(server, null, where);
+  if (opens.unknown) return whenUnknown;
+  if (realFile(opens.file) === realFile(target)) return null;
+  return path.relative(opens.dir, path.resolve(target)).replace(/\\/g, '/');
 }
 
 /**
@@ -157,10 +241,10 @@ function gateMismatch(server, lockPath) {
  * name and against this lock. It is a statement about the config, not about the
  * program a machine finds under that name.
  */
-export function mcpStatus({ lockPath = resolveLock(), configPath = DEFAULT_MCP_CONFIG } = {}) {
+export function mcpStatus({ lockPath = resolveLock(), configPath = DEFAULT_MCP_CONFIG, cwd = process.cwd(), env = process.env } = {}) {
   const lock = readLock(lockPath);
   return readMcpConfig(configPath).servers.map((s) => {
-    const mismatch = s.wrapped ? gateMismatch(s, lockPath) : null;
+    const mismatch = s.wrapped ? gateMismatch(s, lockPath, { cwd, env }) : null;
     return {
       name: s.name, kind: s.kind,
       pinned: !!(lock.skills[s.name] && lock.skills[s.name].kind === 'mcp'),
@@ -181,14 +265,20 @@ export function mcpStatus({ lockPath = resolveLock(), configPath = DEFAULT_MCP_C
  * a surprise for anyone still adopting. `prefix` replaces the command that runs
  * the gate; it must be one `mcp install` can recognise again on the next run.
  *
- * A server that is already gated keeps the `--strict` and `--lock` it has. A
- * re-run after an upgrade moves the gate to the new release; it must not also
- * turn a strict gate into a lenient one because the flag was not typed again.
- * `mcp uninstall` is how a gate is loosened.
+ * Which lock the gate is pointed at: `lock`, when the caller names one; else the
+ * one an existing gate already has; else `lockPath`. The `--lock` is written
+ * only when the gate would not find that lock by itself, and as a path from the
+ * directory the server starts in, so a server with a `cwd` of its own still
+ * reads this project's pins.
+ *
+ * A server that is already gated keeps the `--strict` it has. A re-run after an
+ * upgrade moves the gate to the new release; it must not also turn a strict gate
+ * into a lenient one because the flag was not typed again. `mcp uninstall` is
+ * how a gate is loosened.
  */
-export function gateConfig({ lockPath = resolveLock(), configPath = DEFAULT_MCP_CONFIG, strict = false, all = false, lock: lockFlag = null, prefix = null, version = null, platform = process.platform } = {}) {
-  if (prefix && !(prefix.length && unwrapLaunch(prefix[0], [...prefix.slice(1), '--', 'x']).wrapped)) {
-    throw new Error('--command must run truecopy-mcp itself (by name or absolute path), or reach it through node or `npx -p @askalf/truecopy`');
+export function gateConfig({ lockPath = resolveLock(), configPath = DEFAULT_MCP_CONFIG, strict = false, all = false, lock: lockFlag = null, prefix = null, version = null, platform = process.platform, cwd = process.cwd(), env = process.env } = {}) {
+  if (prefix && !isGatePrefix(prefix)) {
+    throw new Error('--command must run truecopy-mcp itself (by name or absolute path), or reach it through `node <absolute path>/mcp-cli.mjs` or `npx -p @askalf/truecopy`, with no flags of its own');
   }
   const lock = readLock(lockPath);
   const config = readMcpConfig(configPath);
@@ -203,7 +293,8 @@ export function gateConfig({ lockPath = resolveLock(), configPath = DEFAULT_MCP_
     const keep = s.wrapped ? s.gate : null;
     const isStrict = strict || !!keep?.strict;
     const next = wrapLaunch({
-      name, command: s.command, args: s.args, strict: isStrict, lock: lockFlag ?? keep?.lock ?? null,
+      name, command: s.command, args: s.args, strict: isStrict,
+      lock: lockFlag !== null ? lockArgFor(s, lockFlag, { cwd, env }, { whenUnknown: lockFlag }) : keep?.lock ?? lockArgFor(s, lockPath, { cwd, env }),
       // npx is a .cmd shim on Windows, which a client cannot spawn directly: there
       // the gate goes behind `cmd /c`, as it does wherever the server already does.
       prefix: prefix || gatePrefix(version, { viaCmd: platform === 'win32' || launchesViaCmd(s.command, s.args) }),

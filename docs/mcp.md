@@ -35,6 +35,8 @@ The launch line itself is not written down: `npx -y <package>` is how most serve
 
 A capture that scans poisoned is refused before its manifest is written. `--force` accepts the findings for exactly those bytes, the same way it does for a file.
 
+A manifest is replaced only together with its pin. If the pin fails after a capture, for example because the signing key does not load, the previous manifest is put back, so the file and the lock never disagree. `add --mcp` does not write through a symlink anywhere on the manifest's path below the working directory, and it does not write over a file that another pin already names as its source; `--manifests <dir>` picks another directory.
+
 One server at a time, from a command line instead of a config:
 
 ```bash
@@ -45,22 +47,24 @@ A snapshot has no config entry behind it, so it pins no launch. The gate enforce
 
 ## Which config
 
-`--mcp` reads `.mcp.json` in the current directory, the file Claude Code keeps per project. `--mcp-config <file>` names any other one: `.cursor/mcp.json`, `.vscode/mcp.json`, Claude Desktop's `claude_desktop_config.json`. The file has to be plain JSON with a `mcpServers` map (or `servers`, as VS Code writes it).
+`--mcp` reads `.mcp.json` in the current directory, the file Claude Code keeps per project. `--mcp-config <file>` names any other one: `.cursor/mcp.json`, `.vscode/mcp.json`, Claude Desktop's `claude_desktop_config.json`. The file has to be plain JSON with a `mcpServers` map (or `servers`, as VS Code writes it). A file with both is refused: a client reads only one of them, and an empty `mcpServers` must not hide the servers VS Code starts from `servers`.
 
 `${VAR}`, `${VAR:-default}` and `${env:VAR}` are expanded from the environment truecopy runs in, and `${workspaceFolder}` is the directory it runs in. A variable the config needs and the environment lacks is an error for that server, and the server is not started. That includes `${input:...}`, which VS Code asks the person for: truecopy has nobody to ask.
+
+The signing key stays with truecopy. `CANON_SIGNING_KEY` is taken out of the environment every server starts in, a config's `env` cannot set it, and `${CANON_SIGNING_KEY}` in a config is an error. `add --mcp --sign` in CI holds the private key, and the server being vetted is the one party that must not read it.
 
 A remote server (`url`, or `type` `http` or `sse`) is skipped: truecopy opens no network connection of its own, and `truecopy-mcp` gates stdio servers. To gate one, launch it through a stdio bridge such as `mcp-remote`; it is then a stdio server like any other.
 
 ## What truecopy starts
 
-`scan --mcp`, `add --mcp` and `verify --mcp` start the servers the config names, with the config's `env`, the way your MCP client would. Each launch is printed to stderr before it happens, and there is no shell in between. Two limits:
+`scan --mcp`, `add --mcp` and `verify --mcp` start the servers the config names, with the config's `env`, the way your MCP client would. Each launch is announced on stderr before it happens, by server name and executable; argument values are not printed, because that is where a stdio bridge carries its API key. There is no shell in between. Two limits:
 
 - A launch command the detection engine rates dangerous (a download piped to a shell, a recursive delete of the root) is never started from a config. It is judged twice, as the config spells it and with its variables and defaults filled in, so a command assembled from `${VAR:-default}` pieces is read as the line that would run. It is reported as flagged. `--force` does not change that. If you typed the command yourself, `truecopy snapshot --force` starts it.
 - `verify --mcp` starts a server only when its lock entry verifies and the launch in the config is the one that was pinned. A pull request that edits `.mcp.json` does not get its new command run by the check.
 
 `scan --mcp` and `add --mcp` start everything else the config names, so run them where you would run the client. For a repository you do not trust yet, read its `.mcp.json` first.
 
-No server is left running: each capture waits for the server to exit, and one that ignores the request is stopped by force.
+No server is left running: each capture waits for the server to exit, and one that ignores the request is stopped by force. On Linux and macOS the server runs in a process group of its own and the whole group is stopped, so a server behind a launcher such as `npx` goes with it. On Windows the process tree is stopped from the process that was started; a launcher that exits ahead of a server which ignores its input closing is the one case that does not reach.
 
 A server gets 60 seconds to list its tools, which covers a cold `npx` fetch; `--timeout <seconds>` changes it. On Windows a `.cmd` shim such as `npx` has to be launched as `cmd /c npx ...`, in the config and after `--` alike.
 
@@ -90,12 +94,22 @@ On Windows `npx` is a `.cmd` shim a client cannot start directly, so there the g
 |---|---|
 | `--strict` | The gate blocks every tool of a server when anything about it is off, instead of dropping only the bad parts. |
 | `--all` | Gate servers that are not pinned as well. They then serve no tools until they are pinned: the lock becomes a whitelist. |
-| `--lock <file>` | Point the gate at a lock that is not `truecopy.lock` in the directory the client starts servers from. |
-| `--command <cmd>` | Reach the gate another way, for example `--command truecopy-mcp` with a global install. Quote a part that has a space in it: `--command '"C:\Program Files\nodejs\node.exe" "D:\tools\truecopy\src\mcp-cli.mjs"'`. |
+| `--lock <file>` | The lock the gate enforces, when it is not `truecopy.lock` here. |
+| `--command <cmd>` | Reach the gate another way, for example `--command truecopy-mcp` with a global install. The command carries no gate flags of its own. Quote a part that has a space in it: `--command '"C:\Program Files\nodejs\node.exe" "D:\tools\truecopy\src\mcp-cli.mjs"'`. |
 
 `mcp install` is idempotent. A server that is already gated keeps the `--strict` and `--lock` it has, so a re-run after an upgrade never turns a strict gate into a lenient one; `mcp uninstall` gives every gated server its own launch back, and is how a gate is loosened.
 
-`mcp status` shows where each server stands without starting anything; `mcp status --strict` exits 1 when a stdio server is not both pinned and gated, which makes it a CI check. A server counts as gated when the config runs it through `truecopy-mcp`, by bare name, absolute path, `node <absolute path>/mcp-cli.mjs` or `npx -p @askalf/truecopy@<version>`, under its own `--name` and against this lock. A `truecopy-mcp` at a relative path such as `./tools/truecopy-mcp` does not count: that is a file in the working tree, which is whatever the repository's author put there. `gated` is a statement about the config. It cannot vouch for the program a machine finds under that name.
+The gate runs where the client starts the server, and with no `--lock` it opens the lock in that directory. For a server with a `cwd` of its own that is another directory, so `mcp install` writes the `--lock` such a gate needs, as a path from there: a server with `"cwd": "packages/api"` gets `--lock=../../truecopy.lock`.
+
+`mcp status` shows where each server stands without starting anything; `mcp status --strict` exits 1 when a stdio server is not both pinned and gated, which makes it a CI check. A server counts as gated when all of this holds:
+
+- The config runs it through the gate in one of three forms, each optionally behind `cmd /c`: `truecopy-mcp` itself, `node <absolute path>/mcp-cli.mjs`, or `npx -p @askalf/truecopy[@<version>] truecopy-mcp`.
+- Every program on the way (`cmd`, `node`, `npx`, the gate) is a bare name or an absolute path. A relative path such as `./tools/npx` or `./tools/truecopy-mcp` is a file in the working tree, which is whatever the repository's author put there.
+- The gate's flags are `--name`, `--lock` and `--strict`, each at most once and nothing else. `--name=a --name b` is not read at all.
+- The `--name` is the server's own, so the gate enforces this server's pin.
+- The lock the gate opens, from the directory the server starts in, is the lock `mcp status` was pointed at.
+
+`gated` is a statement about the config. It cannot vouch for the program a machine finds under a bare name: that depends on the machine's `PATH`, and on Windows a bare name is looked up in the current directory first.
 
 What the gate does with a live server:
 
@@ -108,6 +122,8 @@ What the gate does with a live server:
 | `instructions` that match the pin | served | served |
 | `instructions` that changed, were never pinned or scan poisoned | removed from the reply | removed, and every tool blocked |
 | a call to a tool that was dropped | error | error |
+
+Under `--strict` a problem is final for the session. A server chooses the order it sends things in, so a clean tool list followed by changed instructions ends the same way as the other order: the tools already served stop being callable, and no later list brings one back.
 
 A server pinned before truecopy recorded `instructions` has none in its pin, so the gate removes them, and under `--strict` that blocks its tools as well. Pin it again with `add --mcp` and they are served.
 

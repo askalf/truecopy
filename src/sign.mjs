@@ -29,6 +29,13 @@ export const normPem = (p) => String(p).replace(/\r\n/g, '\n').trim();
 const enc64 = (s) => Buffer.from(s, 'utf8').toString('base64');
 const dec64 = (s) => Buffer.from(s, 'base64').toString('utf8');
 
+// The environment variable that can hold the private signing key. Anything that
+// starts another program on a config's say-so (the live MCP capture) keeps this
+// out of that program's environment: the subject of a scan is not handed the key
+// that vouches for scans. Windows environment names ignore case.
+export const SIGNING_KEY_ENV = 'CANON_SIGNING_KEY';
+export const isSigningKeyName = (name) => String(name).toUpperCase() === SIGNING_KEY_ENV;
+
 // A signing key injected via the environment — CI mode. CANON_SIGNING_KEY holds the
 // PRIVATE key (base64-encoded PEM, or a raw PEM); the PUBLIC key is DERIVED from it,
 // so the CI secret is just the private half and signing needs no file or keychain.
@@ -36,7 +43,7 @@ const dec64 = (s) => Buffer.from(s, 'base64').toString('utf8');
 // over the local key, so `canon … --sign` in CI signs with this identity. Because the
 // public key is derived, a key minted locally and exported here keeps the same keyId.
 function envKey() {
-  const raw = process.env.CANON_SIGNING_KEY;
+  const raw = process.env[SIGNING_KEY_ENV];
   if (!raw) return null;
   try {
     const privateKey = raw.includes('-----BEGIN') ? raw : dec64(raw);
