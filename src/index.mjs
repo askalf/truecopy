@@ -63,8 +63,33 @@ export function scan(source) {
 }
 
 /** Pin a vetted skill into the lock. Refuses to pin a flagged skill unless force. */
-export function pin(source, { lockPath = resolveLock(), sign = false, force = false, name, check = null } = {}) {
+export function pin(source, opts = {}) {
   const skill = loadSkill(source);
+  const loaded = skillHash(skill);
+  // The source is read once more inside the guard. Scanning takes a while, and
+  // a command that replaces the same file (`add --mcp` writing a manifest) may
+  // have committed in between: the pin would then name bytes that are gone.
+  const unchanged = () => { try { return skillHash(loadSkill(source)) === loaded; } catch { return false; } };
+  return pinSkill(skill, {
+    ...opts,
+    check: (lock) => (opts.check && opts.check(lock)) || (unchanged() ? null : `${source} changed while it was being pinned: run the command again`),
+  });
+}
+
+/**
+ * Pin an already loaded skill. `pin` is this for a source on disk; a caller that
+ * holds the content in memory (a manifest just captured from a live server)
+ * comes here directly, and puts its file in place with `publish`.
+ *
+ * `check(lock)` and `publish()` both run inside the lock's guard, in that order,
+ * at the moment of the write. `check` sees the lock as it is then, so nothing
+ * another process pinned since the caller last looked can be replaced unseen; a
+ * reason (a string) refuses the pin and leaves the lock untouched. `publish`
+ * writes whatever file the entry points at and returns how to take that back,
+ * which happens if the lock update then fails. Nothing is published before the
+ * check passes, so no other command can pin bytes that were only provisional.
+ */
+export function pinSkill(skill, { lockPath = resolveLock(), sign = false, force = false, name, check = null, publish = null } = {}) {
   const s = scanSkill(skill);
   if (s.verdict === 'flagged' && !force) return { ok: false, reason: 'flagged', findings: s.findings, skill };
   const hash = skillHash(skill);
@@ -80,14 +105,11 @@ export function pin(source, { lockPath = resolveLock(), sign = false, force = fa
     parts: partsOf(skill),
     ...(sign ? { sig: signHash(hash), signed: true } : {}),
   };
-  // `check(lock)` is a caller's last word on whether this pin may go in: it sees
-  // the lock as it is inside the guard, at the moment of the write, so nothing
-  // another process pinned since the caller last looked can be replaced unseen.
-  // A reason (a string) refuses the pin and leaves the lock untouched.
   let refused = null;
   updateLock(lockPath, (lock, ctx) => {
     refused = check ? check(lock) || null : null;
     if (refused) return ctx.skip();
+    if (publish) ctx.undo(publish());
     lock.skills[key] = entry;
   });
   if (refused) return { ok: false, reason: 'refused', why: String(refused), skill };

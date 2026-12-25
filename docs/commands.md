@@ -23,6 +23,7 @@ truecopy add --claude --claude-plugins --sign   # pin every Claude Code skill â€
 truecopy hook install                    # â€¦and wire the invocation-time gate into .claude/settings.json
 truecopy add --mcp --sign                # start every stdio server in .mcp.json, capture its tools and instructions, pin them
 truecopy mcp install                     # route each pinned server through truecopy-mcp (mcp uninstall undoes it, mcp status shows where things stand)
+truecopy mcp status --strict --trust-gate /opt/truecopy/src/mcp-cli.mjs   # count a gate reached by an absolute path you vouch for
 truecopy verify --mcp                    # hold each live server to its pin: a changed, added or removed tool is drift, and so is a changed launch
 truecopy snapshot --name fs --out fs.json -- <server cmd>   # capture one server from its command line
 ```

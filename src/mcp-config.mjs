@@ -26,6 +26,8 @@ export const DEFAULT_MCP_CONFIG = '.mcp.json';
 const WINDOWS = 'win32';
 const baseName = (t, platform) => String(t).split(platform === WINDOWS ? /[\\/]/ : /\//).pop();
 const isAbsolute = (t, platform) => (platform === WINDOWS ? /^([\\/]|[A-Za-z]:[\\/])/.test(t) : t.startsWith('/'));
+/** Whether a program or script named in a launch is an absolute path, by `platform`'s rules. */
+export const isAbsolutePath = (t, platform = process.platform) => isAbsolute(String(t), platform);
 // A bare name has no directory in it: no separator, and on Windows no drive
 // either (`C:tool` is relative to a directory on that drive).
 const isBare = (t, platform) => (platform === WINDOWS ? !/[\\/:]/.test(t) : !t.includes('/'));
@@ -100,16 +102,19 @@ function redirectsGate(name) {
 // Anything else is some other program that merely has "truecopy-mcp" among its
 // arguments, and reporting that server as gated would be the gate vouching for a
 // launcher it never looked at.
-// → { at, version }: `version` is the release an npx form names, null when the
-//   form names none (the bin on PATH, a checkout, the package at no version).
+// → { at, version, programs }: `version` is the release an npx form names, null
+//   when the form names none (the bin on PATH, a checkout, the package at no
+//   version). `programs` is every program and script the launch runs on the way
+//   to the gate, the gate included, as the config spells them.
 function findGate(tokens, platform) {
-  const NONE = { at: -1, version: null };
+  const NONE = { at: -1, version: null, programs: [] };
   let i = 0;
   if (programIs(tokens[0], 'cmd', platform) && /^\/c$/i.test(tokens[1] ?? '')) i = 2;
+  const lead = i ? [tokens[0]] : [];
   const head = tokens[i];
   if (head === undefined) return NONE;
-  if (isGateExe(head, platform) || isGateModule(head, platform)) return { at: i, version: null };
-  if (programIs(head, 'node', platform)) return tokens[i + 1] !== undefined && isGateModule(tokens[i + 1], platform) ? { at: i + 1, version: null } : NONE;
+  if (isGateExe(head, platform) || isGateModule(head, platform)) return { at: i, version: null, programs: [...lead, head] };
+  if (programIs(head, 'node', platform)) return tokens[i + 1] !== undefined && isGateModule(tokens[i + 1], platform) ? { at: i + 1, version: null, programs: [...lead, head, tokens[i + 1]] } : NONE;
   if (!programIs(head, 'npx', platform)) return NONE;
   let pkg = null;
   for (let j = i + 1; j < tokens.length; j++) {
@@ -122,7 +127,7 @@ function findGate(tokens, platform) {
       continue;
     }
     // npx runs a bin of the package by its name: not a path, not a file.
-    return pkg && /^(truecopy-mcp|canon-mcp)$/.test(a) ? { at: j, version: pkg.version } : NONE;
+    return pkg && /^(truecopy-mcp|canon-mcp)$/.test(a) ? { at: j, version: pkg.version, programs: [...lead, head] } : NONE;
   }
   return NONE;
 }
@@ -150,8 +155,9 @@ function gateFlags(flags) {
  * through the gate.
  * → { wrapped, command, args, gate }
  * `command`/`args` are always the server's OWN launch: for a wrapped entry, what
- * follows the gate's `--`. `gate` holds the wrapper's flags, and the release an
- * npx form names. Being recognised here is what lets `mcp install` upgrade a
+ * follows the gate's `--`. `gate` holds the wrapper's flags, the release an npx
+ * form names, and the programs the launch runs to reach the gate. Being
+ * recognised here is what lets `mcp install` upgrade a
  * wrapper and `mcp uninstall` remove it; whether `mcp status` vouches for it is
  * a further question (gateConcern). truecopy-mcp with
  * nothing behind it is the standalone server: an ordinary server, not a wrap.
@@ -163,13 +169,13 @@ function gateFlags(flags) {
 export function unwrapLaunch(command, args = [], { platform = process.platform } = {}) {
   const tokens = [String(command), ...args.map(String)];
   const asIs = { wrapped: false, command: tokens[0], args: tokens.slice(1), gate: null };
-  const { at, version } = findGate(tokens, platform);
+  const { at, version, programs } = findGate(tokens, platform);
   if (at < 0) return asIs;
   const sep = tokens.indexOf('--', at + 1);
   if (sep < 0 || sep === tokens.length - 1) return asIs;
   const gate = gateFlags(tokens.slice(at + 1, sep));
   if (!gate) return asIs;
-  return { wrapped: true, command: tokens[sep + 1], args: tokens.slice(sep + 2), gate: { ...gate, version } };
+  return { wrapped: true, command: tokens[sep + 1], args: tokens.slice(sep + 2), gate: { ...gate, version, programs } };
 }
 
 /**
@@ -212,8 +218,11 @@ export function wrapLaunch({ name, command, args = [], prefix, strict = false, l
  * caller asked for these servers by name, and "none found" would read as clean.
  */
 export function readMcpConfig(file = DEFAULT_MCP_CONFIG, { platform = process.platform } = {}) {
-  let raw;
-  try { raw = fs.readFileSync(file, 'utf8'); }
+  // The path is resolved once, by the filesystem, as it is written: links
+  // followed, and `..` taken from wherever the path has led by then. The file
+  // that resolves to is the one read here and the one writeMcpConfig replaces.
+  let target, raw;
+  try { target = fs.realpathSync.native(file); raw = fs.readFileSync(target, 'utf8'); }
   catch (e) {
     if (e && e.code === 'ENOENT') throw new Error(`no MCP config at ${file}`);
     throw new Error(`unreadable MCP config ${file}: ${e && e.message || e}`);
@@ -229,7 +238,7 @@ export function readMcpConfig(file = DEFAULT_MCP_CONFIG, { platform = process.pl
   if (maps.length > 1) throw new Error(`MCP config ${file} has both "mcpServers" and "servers": a client reads only one of them, and truecopy cannot tell which. Keep the one your client reads`);
   const key = maps[0];
   const servers = Object.keys(json[key]).map((name) => describeServer(name, json[key][name], platform));
-  return { file, raw, json, key, servers };
+  return { file, target, raw, json, key, servers };
 }
 
 function describeServer(name, raw, platform) {
@@ -343,8 +352,11 @@ function indentOf(raw) {
  * final newline are the original's.
  */
 export function writeMcpConfig(config) {
-  let target = config.file;
-  try { target = fs.realpathSync(config.file); } catch {}
+  // The file that was read, never the path worked out a second way: resolving
+  // `api/../config.json` on paper names a different file from the one the
+  // filesystem opened when `api` is a link.
+  const { target } = config;
+  if (typeof target !== 'string' || !target) throw new Error(`cannot write ${config.file}: it was not read through readMcpConfig`);
   let mode = null;
   try { mode = fs.statSync(target).mode & 0o777; } catch {}
   const body = JSON.stringify(config.json, null, indentOf(config.raw)) + (/\n$/.test(config.raw) ? '\n' : '');

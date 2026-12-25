@@ -9,7 +9,7 @@ import { scan, pin, unpin, verify, diff, readLock, resolveLock, ensureKey, keyId
 import { discoverClaudeSkills, discoverClaudePluginSkills, discoverMarketplaceSkills, resolveClaudeSkill } from './claude.mjs';
 import { readMcpConfig, splitCommand, DEFAULT_MCP_CONFIG, DEFAULT_MANIFEST_DIR } from './mcp-config.mjs';
 import { captureServer, buildManifest, DEFAULT_CAPTURE_TIMEOUT_MS } from './snapshot.mjs';
-import { captureConfigServer, scanLaunch, manifestPaths, writeManifest, replaceManifest, pinConflict, verifyLive, mcpStatus, gateConfig, ungateConfig } from './mcp-live.mjs';
+import { captureConfigServer, scanLaunch, manifestPaths, writeManifest, pinManifest, verifyLive, mcpStatus, gateConfig, ungateConfig } from './mcp-live.mjs';
 
 // This build's version — so `hook install` can PIN the gate command to a git tag
 // (a released version always has one) instead of fetching an unpinned ref at every
@@ -27,7 +27,16 @@ const opt = (name, def) => {
   const eq = pre.find((x) => x.startsWith(name + '='));
   return eq ? eq.slice(name.length + 1) : def;
 };
-const VALUE_FLAGS = new Set(['--lock', '--name', '--trust', '--settings', '--command', '--marketplace', '--mcp-config', '--manifests', '--out', '--timeout']); // consume the next token as a value
+const VALUE_FLAGS = new Set(['--lock', '--name', '--trust', '--settings', '--command', '--marketplace', '--mcp-config', '--manifests', '--out', '--timeout', '--trust-gate']); // consume the next token as a value
+// Every value of a flag that may be given more than once.
+const optAll = (name) => {
+  const values = [];
+  pre.forEach((x, i) => {
+    if (x === name) { const nx = pre[i + 1]; if (nx !== undefined && !nx.startsWith('--')) values.push(nx); }
+    else if (x.startsWith(name + '=')) values.push(x.slice(name.length + 1));
+  });
+  return values.filter(Boolean);
+};
 const sources = (() => {
   const out = [];
   for (let i = 1; i < pre.length; i++) {
@@ -128,6 +137,7 @@ function usage() {
   truecopy snapshot --name <n> [--out <file>] -- <server cmd...>
                                     capture one live server's tools and instructions as a manifest
   truecopy mcp status                  which servers in .mcp.json are pinned, and which run through the gate
+                                       (--trust-gate <path>: count a gate reached by that absolute path)
   truecopy mcp install [--strict] [--all]
                                     route each pinned server through truecopy-mcp (idempotent; --all
                                     gates unpinned servers too, which then serve no tools)
@@ -262,16 +272,10 @@ async function addLive({ sign, force }, opts) {
       continue;
     }
     try {
-      // The new manifest replaces the old one only together with its pin: if the
-      // pin fails (a signing key that does not load), the old file is put back.
-      // It replaces nothing but an MCP pin of this name (see pinConflict).
-      // The conflict is looked for twice: before the file is touched, and again
-      // inside the lock update, where nothing can be pinned in between.
-      const p = replaceManifest(file, r.manifest, () => {
-        const done = pin(file, { lockPath, sign, force, name: r.name, check: (lock) => pinConflict(lock, file, r.name) });
-        if (!done.ok) throw new Error(done.why || `not pinned: ${done.reason}`);
-        return done;
-      }, { lockPath, name: r.name });
+      // The manifest goes to disk only together with its pin, inside the lock
+      // update, and replaces nothing but an MCP pin of this name (pinManifest).
+      const p = pinManifest(file, r.manifest, { lockPath, sign, force, name: r.name });
+      if (!p.ok) throw new Error(p.why || `not pinned: ${p.reason}`);
       out(`${mark.ok} pinned ${c(C.bold, p.name)} ${c(C.dim, p.hash.slice(0, 12))}${c(C.dim, ` · ${r.manifest.tools.length} tools · ${file}`)}${p.signed ? c(C.dim, ' · signed') : ''}`);
     } catch (e) { out(`${c(C.red, '✗')} ${r.name}: ${e.message}`); bad++; }
   }
@@ -289,6 +293,7 @@ async function runAdd() {
     try {
       const r = pin(src, { lockPath, sign: !!sign, force: !!force, name: name || opt('--name', undefined) });
       if (r.ok) out(`${mark.ok} pinned ${c(C.bold, r.name)} ${c(C.dim, r.hash.slice(0, 12))}${r.signed ? c(C.dim, ' · signed') : ''}${r.advisories ? c(C.yel, ` · ${r.advisories} advisory`) : ''}`);
+      else if (r.reason === 'refused') { out(`${c(C.red, '✗')} ${name || src}: ${r.why}`); bad++; }
       else { out(`${mark.flagged} refused ${c(C.bold, name || src)} — poisoned (use --force to override):`); r.findings.forEach((f) => out(findingLine(f))); bad++; }
     } catch (e) { out(`${c(C.red, '✗')} ${src}: ${e.message}`); bad++; }
   }
@@ -408,7 +413,9 @@ function runMcp() {
 
   if (action === 'status') {
     let rows;
-    try { rows = mcpStatus({ lockPath, configPath }); } catch (e) { return fail(e); }
+    // --trust-gate <path> (repeatable): an absolute path on the way to the gate
+    // that the person running this check vouches for. The config cannot say so.
+    try { rows = mcpStatus({ lockPath, configPath, trusted: optAll('--trust-gate') }); } catch (e) { return fail(e); }
     // --strict makes it a check: every stdio server pinned AND behind the gate.
     const open = rows.filter((r) => r.kind === 'stdio' && !(r.pinned && r.gated));
     if (jsonOut) out(JSON.stringify({ config: configPath, servers: rows, ungated: open.length }));
@@ -455,7 +462,7 @@ function runMcp() {
     return 0;
   }
 
-  out('usage: truecopy mcp status [--strict]   ·   truecopy mcp install [--strict] [--all] [--command <cmd>]   ·   truecopy mcp uninstall     (all take --mcp-config <file>)');
+  out('usage: truecopy mcp status [--strict] [--trust-gate <path>]   ·   truecopy mcp install [--strict] [--all] [--command <cmd>]   ·   truecopy mcp uninstall     (all take --mcp-config <file>)');
   return 2;
 }
 
@@ -780,5 +787,16 @@ const table = { scan: runScan, add: runAdd, remove: runRemove, unpin: runRemove,
 if (!cmd || cmd === '-h' || cmd === '--help' || !table[cmd]) { usage(); process.exit(cmd && cmd !== '-h' && cmd !== '--help' ? 2 : 0); }
 // The commands that start a server are async; the rest return their exit code
 // directly. `await` takes both, and the exit code stays the whole contract.
-try { process.exit(await table[cmd]()); }
-catch (e) { process.stderr.write(`canon: ${e && e.message || e}\n`); process.exit(1); }
+let exitCode;
+try { exitCode = await table[cmd](); }
+catch (e) { process.stderr.write(`canon: ${e && e.message || e}\n`); exitCode = 1; }
+// A report written to a pipe is queued when the reader is slower than the
+// writer, and exiting drops what is still queued: a large `--json` document
+// arrived cut off. An empty write is called back once everything before it
+// has been handed over (or the reader is gone), so wait for that, then exit.
+await Promise.all([process.stdout, process.stderr].map((stream) => new Promise((done) => {
+  if (stream.destroyed || stream.writableEnded) return done();
+  stream.once('error', done);
+  stream.write('', () => done());
+})));
+process.exit(exitCode);

@@ -66,6 +66,10 @@ export function fuzz(data) {
       const concern = gateConcern(u.gate, { [command]: 'x' });
       if (concern !== null && typeof concern !== 'string') throw new Error('gateConcern returned neither a reason nor null');
       if (u.gate.version !== null && !/^\d+\.\d+\.\d+$/.test(u.gate.version)) throw new Error(`unwrapLaunch read a release that is not one: ${JSON.stringify(u.gate.version)}`);
+      const tokens = [String(c), ...a.map(String)];
+      if (!Array.isArray(u.gate.programs) || !u.gate.programs.length || u.gate.programs.some((t) => !tokens.includes(t))) {
+        throw new Error(`unwrapLaunch named a program that is not in the launch: ${JSON.stringify(u.gate.programs).slice(0, 200)}`);
+      }
     }
     const given = [String(c), ...a.map(String)];
     const own = [u.command, ...u.args];

@@ -58,7 +58,7 @@ test('wrapLaunch puts the gate in front, and unwrapLaunch reads the server launc
   const w = wrapLaunch({ name: 'fs', command: 'npx', args: ['-y', 'srv', '/work'], prefix: gatePrefix('1.2.3'), strict: true, lock: 'ci/truecopy.lock' });
   assert.deepEqual(w, { command: 'npx', args: ['-y', '-p', '@askalf/truecopy@1.2.3', 'truecopy-mcp', '--name=fs', '--strict', '--lock=ci/truecopy.lock', '--', 'npx', '-y', 'srv', '/work'] });
   assert.deepEqual(unwrapLaunch(w.command, w.args), {
-    wrapped: true, command: 'npx', args: ['-y', 'srv', '/work'], gate: { name: 'fs', lock: 'ci/truecopy.lock', strict: true, version: '1.2.3' },
+    wrapped: true, command: 'npx', args: ['-y', 'srv', '/work'], gate: { name: 'fs', lock: 'ci/truecopy.lock', strict: true, version: '1.2.3', programs: ['npx'] },
   });
 });
 
@@ -168,9 +168,9 @@ test('unwrapLaunch takes no program on the way to the gate from the working tree
 
 test('unwrapLaunch reads the gate flags one way only, or not at all', () => {
   const read = (...flags) => unwrapLaunch('truecopy-mcp', [...flags, '--', 'srv']);
-  assert.deepEqual(read('--name', 'fs', '--lock', 'ci/x.lock', '--strict').gate, { name: 'fs', lock: 'ci/x.lock', strict: true, version: null });
-  assert.deepEqual(read('--strict', '--lock=x', '--name=fs').gate, { name: 'fs', lock: 'x', strict: true, version: null });
-  assert.deepEqual(read().gate, { name: null, lock: null, strict: false, version: null });
+  assert.deepEqual(read('--name', 'fs', '--lock', 'ci/x.lock', '--strict').gate, { name: 'fs', lock: 'ci/x.lock', strict: true, version: null, programs: ['truecopy-mcp'] });
+  assert.deepEqual(read('--strict', '--lock=x', '--name=fs').gate, { name: 'fs', lock: 'x', strict: true, version: null, programs: ['truecopy-mcp'] });
+  assert.deepEqual(read().gate, { name: null, lock: null, strict: false, version: null, programs: ['truecopy-mcp'] });
   for (const flags of [
     // truecopy-mcp takes `--name b` here, a reader that prefers `=` would take `a`
     ['--name=a', '--name', 'b'],
@@ -356,4 +356,38 @@ test('an env block that decides what runs as the gate is a concern', () => {
   for (const name of ['PATH', 'Path', 'NODE_OPTIONS', 'NODE_PATH', 'npm_config_registry', 'NPM_CONFIG_USERCONFIG', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES']) {
     assert.equal(gateConcern(gate, { TOKEN: 'x', [name]: 'anything' }), `the entry's env sets ${name}, which decides what runs as the gate`, name);
   }
+});
+
+test('unwrapLaunch names every program on the way to the gate', () => {
+  const tail = ['--name=fs', '--', 'srv'];
+  const programs = (command, ...args) => unwrapLaunch(command, [...args, ...tail], { platform: 'linux' }).gate.programs;
+  assert.deepEqual(programs('truecopy-mcp'), ['truecopy-mcp']);
+  assert.deepEqual(programs('/usr/local/bin/truecopy-mcp'), ['/usr/local/bin/truecopy-mcp']);
+  assert.deepEqual(programs('node', '/opt/truecopy/src/mcp-cli.mjs'), ['node', '/opt/truecopy/src/mcp-cli.mjs']);
+  assert.deepEqual(programs('/usr/bin/node', '/proc/self/cwd/mcp-cli.mjs'), ['/usr/bin/node', '/proc/self/cwd/mcp-cli.mjs']);
+  assert.deepEqual(programs('npx', '-y', '-p', '@askalf/truecopy@1.0.0', 'truecopy-mcp'), ['npx']);
+  assert.deepEqual(programs('cmd', '/c', 'npx', '-y', '-p', '@askalf/truecopy', 'truecopy-mcp'), ['cmd', 'npx']);
+});
+
+test('a config is replaced at the file it was read from, however the path is spelled', { skip: process.platform === 'win32' }, () => {
+  // `api` is a link to `packages/api`, so `api/../config.json` is
+  // packages/config.json. Settled on paper it would be ./config.json: another file.
+  const dir = fs.mkdtempSync(path.join(baseDir, 'target-'));
+  fs.mkdirSync(path.join(dir, 'packages', 'api'), { recursive: true });
+  fs.symlinkSync(path.join('packages', 'api'), path.join(dir, 'api'));
+  const bystander = '{"mcpServers":{"untouched":{"command":"keep"}}}\n';
+  fs.writeFileSync(path.join(dir, 'config.json'), bystander);
+  fs.writeFileSync(path.join(dir, 'packages', 'config.json'), '{"mcpServers":{"fs":{"command":"srv"}}}\n');
+
+  const cfg = readMcpConfig(`${dir}/api/../config.json`);   // put together by hand: path.join would settle the `..` itself
+  assert.equal(cfg.target, fs.realpathSync.native(path.join(dir, 'packages', 'config.json')));
+  assert.deepEqual(cfg.servers.map((x) => x.name), ['fs']);
+  cfg.json.mcpServers.fs.command = 'gated';
+  writeMcpConfig(cfg);
+  assert.equal(fs.readFileSync(path.join(dir, 'packages', 'config.json'), 'utf8'), '{"mcpServers":{"fs":{"command":"gated"}}}\n');
+  assert.equal(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'), bystander, 'the file the path does not lead to is left alone');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['api', 'config.json', 'packages']);
+
+  // a config object that was not read from disk is not written anywhere
+  assert.throws(() => writeMcpConfig({ file: path.join(dir, 'config.json'), raw: '{}', json: {} }), /was not read through readMcpConfig/);
 });

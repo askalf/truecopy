@@ -34,9 +34,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   means the config runs the server through the gate, under its own `--name`,
   that the gate is not pinned to a release that passes instructions through
   (0.10.6 or earlier), that the entry's `env` does not decide what runs as the
-  gate, and that the file the gate opens from the directory the server starts
-  in is the lock being checked, both compared as the filesystem resolves them;
-  a server with a `cwd` of its own gets the `--lock` it needs.
+  gate, that every absolute path on the way to the gate is one named with
+  `mcp status --trust-gate <path>`, and that the file the gate opens from the
+  directory the server starts in is the lock being checked, both compared as
+  the filesystem resolves them; a server with a `cwd` of its own gets the
+  `--lock` it needs.
 - **`truecopy snapshot --name <n> -- <server cmd>`** captures one server from
   its command line, to stdout or `--out <file>`.
 - **The library exports the same pieces**: `captureServer`, `buildManifest`,
@@ -64,6 +66,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 - **`truecopy-mcp` reports a server command it cannot start.** A command that
   was not on `PATH` ended the proxy with an uncaught exception and a stack
   trace in the client's log. It now says which command failed and exits 127.
+- **A large report written to a pipe arrives whole.** The CLI exited as soon as
+  a command returned, which dropped whatever a slow reader had not taken yet:
+  `verify --json` and other long output could arrive cut off. It now waits for
+  its output to be handed over before it exits.
+- **`truecopy add` does not pin a source that changed while it was scanned.**
+  The source is read once more inside the lock update; when it no longer
+  hashes the same, nothing is pinned and the command says to run it again.
 
 ### Security
 - **A launch command rated dangerous is never started from a config.** `--mcp`
@@ -90,8 +99,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   stayed callable before. No later list brings one back.
 - **`add --mcp` writes manifests only where it says.** It refuses a symlink on
   the manifest's path, a file another pin names as its source (however that
-  source is spelled) and a pinned skill's directory, creates its temporary
-  files exclusively, and puts the previous manifest back when the pin fails.
+  source is spelled) and a pinned skill's directory, and creates its temporary
+  files exclusively. The manifest is written inside the lock update, together
+  with its pin, so a pin that fails leaves the previous manifest untouched and
+  no other command can pin bytes that were only provisional.
+- **`mcp install` and `mcp uninstall` replace the config they read.** The path
+  is resolved once by the filesystem and used for both, so a path such as
+  `api/../config.json`, where `api` is a link, no longer has one file read and
+  another replaced.
 - **`truecopy verify` checks the part hashes of an MCP pin against its
   manifest.** The gate serves a tool or a server's instructions on the strength
   of the per-part hashes in the lock, and a signature covers the manifest hash
