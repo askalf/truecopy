@@ -1,16 +1,19 @@
 // canon — own your agent skills. Vet (scan), pin (lock + hash), and verify
 // (drift) every skill & MCP server before it runs. The supply-chain gate that
 // pairs with warden's runtime firewall: vet it → contain it.
-import { loadSkill, skillHash, joinScanText, PIECE_JOIN } from './skill.mjs';
+import { loadSkill, manifestSkill, skillHash, joinScanText, PIECE_JOIN, INSTRUCTIONS_PART } from './skill.mjs';
 import { scanSkill, detectionInfo } from './scan.mjs';
 import { readLock, writeLock, updateLock, DEFAULT_LOCK, LEGACY_LOCK, resolveLock } from './lock.mjs';
 import { signHash, verifyHashSig, keyId, ensureKey } from './sign.mjs';
 import { loadTrust, trustedSigner, trustKey, untrustKey, listTrust } from './trust.mjs';
 import { sha256, canonicalJson } from './hash.mjs';
 
-export { loadSkill, skillHash, joinScanText, PIECE_JOIN, scanSkill, detectionInfo, readLock, writeLock, updateLock, DEFAULT_LOCK, LEGACY_LOCK, resolveLock };
+export { loadSkill, manifestSkill, skillHash, joinScanText, PIECE_JOIN, INSTRUCTIONS_PART, scanSkill, detectionInfo, readLock, writeLock, updateLock, DEFAULT_LOCK, LEGACY_LOCK, resolveLock };
 export { signHash, verifyHashSig, keyId, ensureKey };
 export { loadTrust, trustedSigner, trustKey, untrustKey, listTrust };
+export { captureServer, buildManifest } from './snapshot.mjs';
+export { readMcpConfig, unwrapLaunch, wrapLaunch, gatePrefix } from './mcp-config.mjs';
+export { captureConfigServer, scanLaunch, verifyLive, mcpStatus, gateConfig, ungateConfig } from './mcp-live.mjs';
 export { claudeSkillRoots, discoverClaudeSkills, discoverClaudePluginSkills, discoverMarketplaceSkills, resolveClaudeSkill } from './claude.mjs';
 
 // A per-part hash map (files of a skill dir, or tools of an MCP server), so a
@@ -23,6 +26,12 @@ function partsOf(skill) {
     // the pinned identity too, so a renamed server or a swapped launch command is
     // an explainable drift, not an invisible one.
     if (skill.manifestEnvelope) parts['(manifest)'] = sha256(canonicalJson(skill.manifestEnvelope));
+    // The server's `instructions` get a part of their own. A client puts them in
+    // front of the model next to the tool descriptions, and the runtime gate can
+    // only hold the live ones to the pin if the lock carries their hash alone:
+    // the envelope hash above mixes in the launch fields the gate never sees.
+    const instructions = skill.manifestEnvelope?.instructions;
+    if (typeof instructions === 'string' && instructions) parts[INSTRUCTIONS_PART] = sha256(instructions);
     return parts;
   }
   return { [skill.name]: sha256(skill.hashInput) };

@@ -1,0 +1,208 @@
+// Capture what a live stdio MCP server puts in front of the model: the
+// `instructions` it returns from `initialize` and every tool it lists. The
+// result is a manifest, the same shape `truecopy add` already pins, so a server
+// can be vetted from the command that launches it instead of from a JSON file
+// somebody had to write by hand.
+//
+// This is the one place truecopy speaks MCP as a client. It starts the command
+// it is given and nothing else, with no shell, and it opens no network
+// connection of its own. Whatever the server prints is untrusted: the capture is
+// bounded in time, bytes and pages, and anything that is not a well-formed reply
+// fails the capture instead of being guessed at.
+import { spawn, spawnSync } from 'node:child_process';
+import readline from 'node:readline';
+
+export const CAPTURE_PROTOCOL = '2025-06-18';
+export const DEFAULT_CAPTURE_TIMEOUT_MS = 60_000;   // room for a cold `npx` fetch of the server
+const MAX_BYTES = 16 * 1024 * 1024;                 // a tool list is kilobytes; this is a hostile-server bound
+const MAX_PAGES = 200;
+const STOP_GRACE_MS = 2000;                         // how long a server gets to exit by itself once its stdin closes
+
+/**
+ * Launch a stdio MCP server, read its surface, and stop it.
+ * → Promise<{ protocolVersion, serverInfo, instructions, tools }>
+ * `env` is added to this process's environment, the way an MCP client does it.
+ */
+export function captureServer({ command, args = [], env, cwd, timeoutMs = DEFAULT_CAPTURE_TIMEOUT_MS, clientVersion = '0.0.0' } = {}) {
+  return new Promise((resolve, reject) => {
+    if (typeof command !== 'string' || !command) { reject(new Error('no server command to launch')); return; }
+    let child;
+    try {
+      child = spawn(command, args.map(String), {
+        stdio: ['pipe', 'pipe', 'pipe'], cwd, windowsHide: true,
+        env: env ? { ...process.env, ...env } : process.env,
+      });
+    } catch (e) { reject(new Error(`could not start ${command}: ${e && e.message || e}`)); return; }
+
+    const tools = [];
+    let done = false, bytes = 0, pages = 0, init = null, stderrTail = '', nextId = 1;
+    const pending = new Map(); // request id → what the reply is for
+
+    const rl = readline.createInterface({ input: child.stdout });
+    let exited = false;
+    child.once('exit', () => { exited = true; });
+    // The promise settles only once the server is gone. A caller that exits right
+    // after a capture must not leave a process behind, and one that ignores a
+    // polite stop would otherwise outlive the capture that started it.
+    //   everywhere: close stdin, which is how a stdio server is told to stop
+    //   POSIX:      SIGTERM at once, SIGKILL after the grace period
+    //   Windows:    nothing more until the grace period ends (there is no gentle
+    //               signal, and killing only `cmd.exe` would orphan what it
+    //               started), then `taskkill /T /F` on the whole tree
+    const finish = (err, value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      rl.close();
+      for (const s of [child.stdout, child.stderr]) { try { s.destroy(); } catch {} }
+      let settled = false, force = null, giveUp = null;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(force); clearTimeout(giveUp);
+        if (err) reject(err); else resolve(value);
+      };
+      if (exited || child.pid === undefined) { settle(); return; }
+      child.once('exit', settle);
+      try { child.stdin.end(); } catch {}
+      const windows = process.platform === 'win32';
+      if (!windows) { try { child.kill('SIGTERM'); } catch {} }
+      force = setTimeout(() => {
+        try {
+          if (windows) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          else child.kill('SIGKILL');
+        } catch {}
+      }, STOP_GRACE_MS);
+      giveUp = setTimeout(settle, STOP_GRACE_MS * 2);   // never hang on a process that cannot be reaped
+    };
+    // What the server wrote to stderr is usually the whole explanation (a missing
+    // API key, a bad path), so the last of it rides along with the failure.
+    const fail = (message) => {
+      const tail = stderrTail.trim().split(/\r?\n/).slice(-3).join(' | ');
+      finish(new Error(tail ? `${message} (server stderr: ${tail})` : message));
+    };
+    const timer = setTimeout(() => fail(`the server did not list its tools within ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`}`), timeoutMs);
+
+    const send = (o) => { try { child.stdin.write(JSON.stringify(o) + '\n'); } catch {} };
+    const request = (method, params, what) => {
+      const id = nextId++;
+      pending.set(id, what);
+      send({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) });
+    };
+    const listTools = (cursor) => request('tools/list', cursor === undefined ? undefined : { cursor }, 'tools');
+    const complete = () => finish(null, {
+      protocolVersion: typeof init.protocolVersion === 'string' ? init.protocolVersion : null,
+      serverInfo: init.serverInfo && typeof init.serverInfo === 'object' ? init.serverInfo : null,
+      instructions: typeof init.instructions === 'string' ? init.instructions : null,
+      tools,
+    });
+
+    child.on('error', (e) => {
+      const hint = e && e.code === 'ENOENT' && process.platform === 'win32'
+        ? ' (on Windows, launch a .cmd shim such as npx through cmd: cmd /c npx ...)' : '';
+      fail(`could not start ${command}: ${e && e.message || e}${hint}`);
+    });
+    // `close`, not `exit`: it fires once stdout has been read to the end, so a
+    // server that answers and exits at once is not reported as having said nothing.
+    child.on('close', (code, signal) => setImmediate(() => fail(`the server exited (${signal || `code ${code}`}) before it listed its tools`)));
+    child.stdin.on('error', () => {});   // EPIPE when the server is already gone; `close` reports that
+    child.stderr.on('data', (d) => { stderrTail = (stderrTail + d).slice(-2000); });
+    child.stdout.on('data', (d) => {
+      bytes += d.length;
+      if (bytes > MAX_BYTES) fail(`the server sent more than ${MAX_BYTES / (1024 * 1024)} MiB before it finished listing its tools`);
+    });
+
+    rl.on('line', (line) => {
+      if (done || !line.trim()) return;
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }   // log output on stdout is not a reply
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+
+      // The server asking the client something. No capability was offered, so
+      // only a ping is answered; anything else is told there is no such method.
+      if (typeof msg.method === 'string') {
+        if (msg.id === undefined || msg.id === null) return;
+        if (msg.method === 'ping') send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        else send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `method not found: ${msg.method}` } });
+        return;
+      }
+
+      const what = pending.get(msg.id);
+      if (!what) return;
+      pending.delete(msg.id);
+      if (msg.error) { fail(`the server refused ${what === 'init' ? 'initialize' : 'tools/list'}: ${String(msg.error.message ?? JSON.stringify(msg.error)).slice(0, 300)}`); return; }
+      const result = msg.result;
+      if (!result || typeof result !== 'object' || Array.isArray(result)) { fail(`the server's ${what === 'init' ? 'initialize' : 'tools/list'} reply has no result object`); return; }
+
+      if (what === 'init') {
+        // The gate removes instructions that are not a string. A capture that
+        // quietly ignored them would call a server fine that the gate does not.
+        if (result.instructions !== undefined && result.instructions !== null && typeof result.instructions !== 'string') { fail("the server's instructions are not a string"); return; }
+        init = result;
+        send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+        // A server that declares no tools capability has no tools to list.
+        const caps = result.capabilities;
+        if (caps && typeof caps === 'object' && !Array.isArray(caps) && !Object.hasOwn(caps, 'tools')) { complete(); return; }
+        listTools();
+        return;
+      }
+
+      if (!Array.isArray(result.tools)) { fail('the server answered tools/list without a tools array'); return; }
+      for (const t of result.tools) {
+        if (!t || typeof t !== 'object' || Array.isArray(t)) { fail('the server listed a tool that is not an object'); return; }
+        tools.push(t);
+      }
+      pages++;
+      const cursor = result.nextCursor;
+      if (typeof cursor !== 'string' || !cursor) { complete(); return; }
+      if (pages >= MAX_PAGES) { fail(`the server paged tools/list past ${MAX_PAGES} pages`); return; }
+      listTools(cursor);
+    });
+
+    request('initialize', {
+      protocolVersion: CAPTURE_PROTOCOL,
+      capabilities: {},
+      clientInfo: { name: 'truecopy', version: clientVersion },
+    }, 'init');
+  });
+}
+
+const toolName = (t) => (typeof t.name === 'string' ? t.name : String(t.name ?? ''));
+
+/**
+ * Turn a capture into the manifest that gets written and pinned.
+ *
+ * It holds what the model reads and nothing else: the server's name, its
+ * `instructions`, its tools. That is exactly the surface the runtime gate
+ * enforces, so "the live server drifted from this manifest" and "the gate would
+ * drop something" are the same statement.
+ *
+ * The launch command itself is left out on purpose. `npx -y <package>` is how
+ * most servers start, and the scan of a manifest's launch fields rates that as
+ * a finding, so recording it would refuse nearly every real server at pin time;
+ * and a launch line, like a server's `env`, is where credentials end up. A
+ * manifest written by hand can still carry `command` and `args`, and they are
+ * hashed and scanned as before.
+ *
+ * Tools are sorted by name (ties keep the server's order), so a server that
+ * lists the same tools in a different order on the next run is the same
+ * manifest, not a drift with nothing to show for it.
+ *
+ * `launchSha256`, when given, pins how the server is launched without writing
+ * the launch down: see launchSha256 in mcp-config.mjs.
+ */
+export function buildManifest({ name, capture, launchSha256 = null }) {
+  const tools = capture.tools
+    .map((t, i) => ({ t, i }))
+    .sort((a, b) => {
+      const x = toolName(a.t), y = toolName(b.t);
+      return x < y ? -1 : x > y ? 1 : a.i - b.i;
+    })
+    .map(({ t }) => t);
+  return {
+    name,
+    ...(launchSha256 ? { launchSha256 } : {}),
+    ...(typeof capture.instructions === 'string' && capture.instructions ? { instructions: capture.instructions } : {}),
+    tools,
+  };
+}

@@ -7,6 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { scan, pin, unpin, verify, diff, readLock, resolveLock, ensureKey, keyId, trustKey, untrustKey, listTrust, loadSkill, skillHash, scanSkill } from './index.mjs';
 import { discoverClaudeSkills, discoverClaudePluginSkills, discoverMarketplaceSkills, resolveClaudeSkill } from './claude.mjs';
+import { readMcpConfig, splitCommand, DEFAULT_MCP_CONFIG, DEFAULT_MANIFEST_DIR } from './mcp-config.mjs';
+import { captureServer, buildManifest, DEFAULT_CAPTURE_TIMEOUT_MS } from './snapshot.mjs';
+import { captureConfigServer, scanLaunch, manifestPaths, writeManifest, verifyLive, mcpStatus, gateConfig, ungateConfig } from './mcp-live.mjs';
 
 // This build's version — so `hook install` can PIN the gate command to a git tag
 // (a released version always has one) instead of fetching an unpinned ref at every
@@ -24,7 +27,7 @@ const opt = (name, def) => {
   const eq = pre.find((x) => x.startsWith(name + '='));
   return eq ? eq.slice(name.length + 1) : def;
 };
-const VALUE_FLAGS = new Set(['--lock', '--name', '--trust', '--settings', '--command', '--marketplace']); // consume the next token as a value
+const VALUE_FLAGS = new Set(['--lock', '--name', '--trust', '--settings', '--command', '--marketplace', '--mcp-config', '--manifests', '--out', '--timeout']); // consume the next token as a value
 const sources = (() => {
   const out = [];
   for (let i = 1; i < pre.length; i++) {
@@ -63,6 +66,38 @@ const allSources = () => {
   ];
 };
 
+// `--mcp` reaches the servers an MCP client config launches (.mcp.json here, or
+// the file `--mcp-config` names): scan, add and verify start each stdio server,
+// read what it serves, and work on that. `--mcp-config <file>` implies `--mcp`.
+// A flag given without its value is a usage error, never a silent default:
+// `verify --mcp-config $UNSET --strict` would otherwise run no live check at all
+// and exit 0.
+class UsageError extends Error {}
+const mcpConfigOpt = () => {
+  const f = opt('--mcp-config', undefined);
+  if (f === undefined) return null;
+  if (typeof f !== 'string' || !f) throw new UsageError('--mcp-config takes the path of an MCP config file');
+  return f;
+};
+const mcpOn = () => !!opt('--mcp', false) || mcpConfigOpt() !== null;
+const mcpConfigPath = () => mcpConfigOpt() || DEFAULT_MCP_CONFIG;
+// Seconds a server gets to list its tools.
+const captureTimeoutMs = () => {
+  const t = opt('--timeout', undefined);
+  if (t === undefined) return DEFAULT_CAPTURE_TIMEOUT_MS;
+  const n = Number(t);
+  if (typeof t !== 'string' || !Number.isFinite(n) || n <= 0) throw new UsageError('--timeout takes a number of seconds');
+  return Math.round(n * 1000);
+};
+// Read every live option before a command does any work, so a bad flag stops it
+// with exit 2 instead of failing halfway through. → null when --mcp is not on.
+const liveSetup = () => (mcpOn() ? liveOpts() : (captureTimeoutMs(), null));
+const usageError = (e) => { process.stderr.write(`truecopy: ${e.message}\n`); return 2; };
+// The launch goes to stderr before the server starts: truecopy is about to run
+// a command from a config file, and the person at the terminal should see which.
+const announceLaunch = (server) => process.stderr.write(`truecopy: starting ${server.name}: ${[server.command, ...server.args].join(' ')}\n`);
+const liveOpts = () => ({ timeoutMs: captureTimeoutMs(), clientVersion: PKG_VERSION || '0.0.0', onLaunch: announceLaunch });
+
 const tty = process.stdout.isTTY;
 const C = { red: '\x1b[31m', grn: '\x1b[32m', yel: '\x1b[33m', dim: '\x1b[2m', bold: '\x1b[1m', rst: '\x1b[0m' };
 const c = (col, s) => (tty ? col + s + C.rst : s);
@@ -80,6 +115,20 @@ function usage() {
   truecopy scan --claude-plugins       …and every skill shipped by installed marketplace plugins
   truecopy add  --claude-plugins       vet + pin those under their \`plugin:skill\` invocation name
   truecopy scan --marketplace <dir>    poison-scan a CLONED marketplace or plugin repo (you fetch, truecopy scans)
+  truecopy scan --mcp                  start every stdio server in .mcp.json and poison-scan what it serves
+  truecopy add  --mcp [--sign]         capture each one into ${DEFAULT_MANIFEST_DIR.replace(/\\/g, '/')}/<name>.json and pin it
+                                    (--mcp-config <file> for another client's config, --manifests <dir>,
+                                    --timeout <seconds>; a remote server is skipped)
+  truecopy verify --mcp [--strict]     ...then hold each live server to its pin: a changed, added or
+                                    removed tool is drift, and a launch that is not the pinned one
+                                    is not started (--strict: an unpinned server fails too)
+  truecopy snapshot --name <n> [--out <file>] -- <server cmd...>
+                                    capture one live server's tools and instructions as a manifest
+  truecopy mcp status                  which servers in .mcp.json are pinned, and which run through the gate
+  truecopy mcp install [--strict] [--all]
+                                    route each pinned server through truecopy-mcp (idempotent; --all
+                                    gates unpinned servers too, which then serve no tools)
+  truecopy mcp uninstall               give every gated server its own launch command back
   truecopy verify [--lock <file>] [--trust <file>] [--require-signed]   re-check every pinned skill
                                     for drift / poisoning (--require-signed: also fail any entry
                                     without a valid signature from a trusted key)
@@ -116,9 +165,50 @@ function usage() {
 
 const advisoryLine = (f) => c(C.dim, `      · ${f.tool}: ${f.flags.join('; ')}  (advisory — capability mention, not an instruction)`);
 
-function runScan() {
+// One row of `scan --mcp` / `add --mcp` for a server that was not captured.
+const liveNote = (r) => (r.status === 'skipped' ? out(c(C.dim, `· ${r.name}  skipped: ${r.reason}`)) : out(`${c(C.red, '✗')} ${r.name}: ${r.error}`));
+const launchRefused = (r, why) => {
+  out(`${mark.flagged} ${c(C.bold, r.name)} ${c(C.dim, '(mcp · live)')}  ${why}`);
+  r.findings.forEach((f) => out(findingLine(f)));
+};
+
+// The servers of the MCP config, or null after reporting why it could not be read.
+function configServers(onError) {
+  try { return readMcpConfig(mcpConfigPath()).servers; }
+  catch (e) { onError(e.message); return null; }
+}
+
+async function scanLive(results, opts) {
+  let bad = 0;
+  const servers = configServers((msg) => { bad++; if (jsonOut) results.push({ name: mcpConfigPath(), live: true, error: msg }); else out(`${c(C.red, '✗')} ${msg}`); });
+  for (const server of servers || []) {
+    const r = await captureConfigServer(server, opts);
+    if (r.status === 'captured') {
+      const s = scanSkill(r.skill);
+      if (jsonOut) results.push({ name: r.name, kind: 'mcp', live: true, tools: r.manifest.tools.length, verdict: s.verdict, findings: s.findings, advisories: s.advisories || [] });
+      else {
+        out(`${mark[s.verdict]} ${c(C.bold, r.name)} ${c(C.dim, `(mcp · live · ${r.manifest.tools.length} tools)`)}  ${s.verdict}`);
+        s.findings.forEach((f) => out(findingLine(f)));
+      }
+      if (s.verdict !== 'clean') bad++;
+    } else if (r.status === 'flagged') {
+      if (jsonOut) results.push({ name: r.name, kind: 'mcp', live: true, launched: false, verdict: 'flagged', findings: r.findings, advisories: [] });
+      else launchRefused(r, 'flagged: the launch command is rated dangerous, so the server was not started');
+      bad++;
+    } else {
+      if (jsonOut) results.push(r.status === 'skipped' ? { name: r.name, live: true, skipped: r.reason } : { name: r.name, live: true, error: r.error });
+      else liveNote(r);
+      if (r.status === 'error') bad++;
+    }
+  }
+  return bad;
+}
+
+async function runScan() {
+  let liveOn;
+  try { liveOn = liveSetup(); } catch (e) { if (e instanceof UsageError) return usageError(e); throw e; }
   const list = allSources();
-  if (!list.length) return (usage(), 2);
+  if (!list.length && !liveOn) return (usage(), 2);
   let bad = 0;
   const results = [];
   for (const { src, name } of list) {
@@ -140,13 +230,48 @@ function runScan() {
       bad++;
     }
   }
+  if (liveOn) bad += await scanLive(results, liveOn);
   if (jsonOut) out(JSON.stringify({ results, flagged: bad }));
   return bad ? 1 : 0;
 }
 
-function runAdd() {
+// `add --mcp`: capture each server, write what it served to a manifest beside
+// the code, and pin that file. The manifest is the reviewable half: it is what a
+// pull request shows when a server's tools change. A poisoned capture is refused
+// BEFORE its manifest is written, so a refusal never leaves a file on disk that
+// disagrees with the lock.
+async function addLive({ sign, force }, opts) {
+  let bad = 0;
+  const servers = configServers((msg) => { bad++; out(`${c(C.red, '✗')} ${msg}`); });
+  if (!servers) return bad;
+  const dirOpt = opt('--manifests', undefined);
+  const paths = manifestPaths(servers, typeof dirOpt === 'string' ? dirOpt : DEFAULT_MANIFEST_DIR);
+  for (const server of servers) {
+    const file = paths.get(server.name);
+    const r = await captureConfigServer(server, { ...opts, source: file });
+    if (r.status === 'flagged') { launchRefused(r, 'refused: the launch command is rated dangerous, so the server was not started'); bad++; continue; }
+    if (r.status !== 'captured') { liveNote(r); if (r.status === 'error') bad++; continue; }
+    const s = scanSkill(r.skill);
+    if (s.verdict === 'flagged' && !force) {
+      out(`${mark.flagged} refused ${c(C.bold, r.name)}: poisoned (use --force to override):`);
+      s.findings.forEach((f) => out(findingLine(f)));
+      bad++;
+      continue;
+    }
+    try {
+      writeManifest(file, r.manifest);
+      const p = pin(file, { lockPath, sign, force, name: r.name });
+      out(`${mark.ok} pinned ${c(C.bold, p.name)} ${c(C.dim, p.hash.slice(0, 12))}${c(C.dim, ` · ${r.manifest.tools.length} tools · ${file}`)}${p.signed ? c(C.dim, ' · signed') : ''}`);
+    } catch (e) { out(`${c(C.red, '✗')} ${r.name}: ${e.message}`); bad++; }
+  }
+  return bad;
+}
+
+async function runAdd() {
+  let liveOn;
+  try { liveOn = liveSetup(); } catch (e) { if (e instanceof UsageError) return usageError(e); throw e; }
   const list = allSources();
-  if (!list.length) return (usage(), 2);
+  if (!list.length && !liveOn) return (usage(), 2);
   const sign = opt('--sign', false), force = opt('--force', false);
   let bad = 0;
   for (const { src, name } of list) {
@@ -156,16 +281,58 @@ function runAdd() {
       else { out(`${mark.flagged} refused ${c(C.bold, name || src)} — poisoned (use --force to override):`); r.findings.forEach((f) => out(findingLine(f))); bad++; }
     } catch (e) { out(`${c(C.red, '✗')} ${src}: ${e.message}`); bad++; }
   }
+  if (liveOn) bad += await addLive({ sign: !!sign, force: !!force }, liveOn);
   return bad ? 1 : 0;
 }
 
-function runVerify() {
+// `verify --mcp`: the lock check above compares each pinned manifest FILE with
+// the lock. This compares each live SERVER with it, which is where a silent
+// upstream update shows. Reported after the lock rows, in a section of its own.
+async function liveCheck(opts, results) {
+  // The lock check has just run; a server whose entry failed it is not started.
+  const verified = new Map(results.map((r) => [r.name, r.status]));
+  try { return await verifyLive({ lockPath, configPath: mcpConfigPath(), strict: !!opt('--strict', false), verified, ...opts }); }
+  catch (e) { return { ok: false, live: [], error: e.message }; }
+}
+
+function printLive({ ok, live, error }) {
+  out(c(C.bold, `\nlive servers (${mcpConfigPath()})`));
+  if (error) { out(c(C.red, `⛔ ${error}`)); return; }
+  const strict = !!opt('--strict', false);
+  for (const r of live) {
+    if (r.status === 'skipped') { out(c(C.dim, `· ${r.name}  skipped: ${r.reason}`)); continue; }
+    if (r.status === 'error') { out(`${c(C.red, '✗')} ${c(C.bold, r.name)}  could not be checked: ${r.error}`); continue; }
+    if (r.status === 'unpinned') { out(`${strict ? c(C.red, '⚠') : mark.unpinned} ${c(C.bold, r.name)}  unpinned${c(C.dim, ` · ${r.reason ? `${r.reason}, ` : ''}not started: pin it with truecopy add --mcp`)}`); continue; }
+    const notStarted = r.launched !== false ? '' : r.status === 'poisoned' ? ' · launch command rated dangerous, not started' : ' · the launch changed since it was pinned, not started';
+    out(`${mark[r.status] || '?'} ${c(C.bold, r.name)}  ${r.status}${r.status === 'ok' ? c(C.dim, ` · ${r.tools} tools`) : ''}${c(C.dim, notStarted)}`);
+    if (r.status === 'drifted') out(c(C.dim, `      ${summary(r)}`));
+    if (r.status === 'poisoned') r.findings.forEach((f) => out(findingLine(f)));
+  }
+  const checked = live.filter((r) => r.status !== 'skipped');
+  const failed = checked.filter((r) => !(r.status === 'ok' || (r.status === 'unpinned' && !strict)));
+  out(ok ? c(C.grn, `\nall ${checked.filter((r) => r.status === 'ok').length} live servers match their pins`) : c(C.red, `\n${failed.length}/${checked.length} live servers FAILED: review above`));
+}
+
+async function runVerify() {
+  let liveOn;
+  try { liveOn = liveSetup(); } catch (e) { if (e instanceof UsageError) return usageError(e); throw e; }
   const { ok, results, error } = verify({ lockPath, trustPath: optTrust(), requireSigned: !!opt('--require-signed', false) });
+  // A lock that cannot be read fails closed before any server is started.
+  const live = liveOn && error === undefined ? await liveCheck(liveOn, results) : null;
+  const allOk = ok && (!live || live.ok);
   // the library return IS the documented shape — emit it verbatim (incl. `error`
   // for a missing/corrupt lock, which keeps failing closed with exit 1)
+  if (jsonOut && live) {
+    out(JSON.stringify({ ok: allOk, results, live: live.live, ...(live.error ? { liveError: live.error } : {}) }));
+    return allOk ? 0 : 1;
+  }
   if (jsonOut) { out(JSON.stringify(error === undefined ? { ok, results } : { ok, results, error })); return ok ? 0 : 1; }
   if (error) { out(c(C.red, `⛔ ${error}`)); return 1; }
-  if (!results.length) { out(c(C.dim, `no pinned skills in ${lockPath}`)); return 0; }
+  if (!results.length) {
+    out(c(C.dim, `no pinned skills in ${lockPath}`));
+    if (live) printLive(live);
+    return allOk ? 0 : 1;
+  }
   for (const r of results) {
     const sig = r.signer ? c(C.dim, ` · signed by ${r.signer}`) : (r.signed ? c(C.dim, ' · signed') : '');
     const acc = r.accepted ? c(C.yel, ' · accepted findings (--force pin)') : '';
@@ -181,7 +348,96 @@ function runVerify() {
     }
   }
   out(ok ? c(C.grn, `\nall ${results.length} pinned skills verified`) : c(C.red, `\n${results.filter((r) => r.status !== 'ok').length}/${results.length} FAILED — review above`));
-  return ok ? 0 : 1;
+  if (live) printLive(live);
+  return allOk ? 0 : 1;
+}
+
+// `snapshot`: capture ONE server from the command that launches it. The manifest
+// goes to --out, or to stdout so it can be read before anything is kept.
+async function runSnapshot() {
+  const name = opt('--name', undefined), outFile = opt('--out', undefined);
+  if (!post.length || typeof name !== 'string') {
+    out('usage: truecopy snapshot --name <name> [--out <file>] [--timeout <seconds>] [--force] -- <mcp-server cmd...>');
+    return 2;
+  }
+  const fail = (msg) => { process.stderr.write(`truecopy: ${msg}\n`); return 1; };
+  // The one place a launch rated dangerous can still be started, with --force:
+  // here the command was typed by the person running it, not read from a config.
+  const pre = scanLaunch(name, post[0], post.slice(1));
+  if (pre.blocked && !opt('--force', false)) {
+    pre.findings.forEach((f) => process.stderr.write(`${f.tool}: ${f.flags.join('; ')}\n`));
+    return fail('the launch command is rated dangerous, so the server was not started (use --force to override)');
+  }
+  let timeoutMs;
+  try { timeoutMs = captureTimeoutMs(); } catch (e) { if (e instanceof UsageError) return usageError(e); throw e; }
+  let capture;
+  try { capture = await captureServer({ command: post[0], args: post.slice(1), timeoutMs, clientVersion: PKG_VERSION || '0.0.0' }); }
+  catch (e) { return fail(e.message); }
+  const manifest = buildManifest({ name, capture });
+  if (typeof outFile !== 'string') { out(JSON.stringify(manifest, null, 2)); return 0; }
+  try { writeManifest(outFile, manifest); } catch (e) { return fail(e.message); }
+  out(`${mark.ok} captured ${c(C.bold, name)} ${c(C.dim, `${manifest.tools.length} tools${manifest.instructions ? ' · instructions' : ''} · ${outFile}`)}`);
+  return 0;
+}
+
+// `mcp`: where the MCP config stands against the lock, and the gate in front of it.
+function runMcp() {
+  const action = sources[0] || 'status';
+  let configPath;
+  try { configPath = mcpConfigPath(); } catch (e) { if (e instanceof UsageError) return usageError(e); throw e; }
+  const strict = !!opt('--strict', false);
+  const fail = (e) => { if (jsonOut) out(JSON.stringify({ error: e.message })); else out(`${c(C.red, '✗')} ${e.message}`); return 1; };
+
+  if (action === 'status') {
+    let rows;
+    try { rows = mcpStatus({ lockPath, configPath }); } catch (e) { return fail(e); }
+    // --strict makes it a check: every stdio server pinned AND behind the gate.
+    const open = rows.filter((r) => r.kind === 'stdio' && !(r.pinned && r.gated));
+    if (jsonOut) out(JSON.stringify({ config: configPath, servers: rows, ungated: open.length }));
+    else {
+      if (!rows.length) out(c(C.dim, `no servers in ${configPath}`));
+      for (const r of rows) {
+        if (r.kind !== 'stdio') { out(c(C.dim, `· ${r.name}  ${r.kind === 'remote' ? 'remote: not gated by truecopy-mcp' : `not a server entry (${r.reason})`}`)); continue; }
+        const good = r.pinned && r.gated;
+        out(`${good ? mark.ok : c(C.yel, '⚠')} ${c(C.bold, r.name)}  ${r.pinned ? 'pinned' : c(C.yel, 'not pinned')} · ${r.gated ? `gated${r.strict ? ' (strict)' : ''}` : c(C.yel, r.mismatch ? `not gated: ${r.mismatch}` : 'not gated')}`);
+      }
+      if (open.length) out(c(C.dim, `\n${open.length} server(s) reach the agent ungated: truecopy add --mcp, then truecopy mcp install`));
+    }
+    return strict && open.length ? 1 : 0;
+  }
+
+  if (action === 'install') {
+    const cmdOverride = opt('--command', undefined);
+    const explicitLock = opt('--lock', undefined);
+    let r;
+    try {
+      r = gateConfig({
+        lockPath, configPath, strict, all: !!opt('--all', false), version: PKG_VERSION,
+        lock: typeof explicitLock === 'string' ? explicitLock : null,
+        prefix: typeof cmdOverride === 'string' ? splitCommand(cmdOverride) : null,
+      });
+    } catch (e) { return fail(e); }
+    for (const x of r.results) {
+      if (x.action === 'skipped') out(c(C.dim, `· ${x.name}  left as is: ${x.reason}`));
+      else out(`${mark.ok} ${c(C.bold, x.name)}  ${x.action === 'unchanged' ? 'already gated' : x.action}${x.strict ? ` ${c(C.yel, '(strict)')}` : ''}`);
+    }
+    out(c(C.dim, r.changed
+      ? `   wrote ${configPath}: restart the MCP client to pick it up, and commit it together with ${lockPath}`
+      : `   ${configPath} unchanged`));
+    return 0;
+  }
+
+  if (action === 'uninstall') {
+    let r;
+    try { r = ungateConfig({ configPath }); } catch (e) { return fail(e); }
+    const undone = r.results.filter((x) => x.action === 'ungated');
+    undone.forEach((x) => out(`${mark.ok} ${c(C.bold, x.name)}  launch command restored`));
+    out(c(C.dim, undone.length ? `   wrote ${configPath}` : `   no gated servers in ${configPath}`));
+    return 0;
+  }
+
+  out('usage: truecopy mcp status [--strict]   ·   truecopy mcp install [--strict] [--all] [--command <cmd>]   ·   truecopy mcp uninstall     (all take --mcp-config <file>)');
+  return 2;
 }
 
 function runDiff() {
@@ -501,7 +757,9 @@ function runHook() {
 
 if (cmd === '--version' || cmd === '-v' || cmd === 'version') { out(PKG_VERSION || 'unknown'); process.exit(0); }
 
-const table = { scan: runScan, add: runAdd, remove: runRemove, unpin: runRemove, verify: runVerify, diff: runDiff, list: runList, 'check-manifest': runCheckManifest, guard: runGuard, key: runKey, trust: runTrust, hook: runHook };
+const table = { scan: runScan, add: runAdd, remove: runRemove, unpin: runRemove, verify: runVerify, diff: runDiff, list: runList, 'check-manifest': runCheckManifest, guard: runGuard, key: runKey, trust: runTrust, hook: runHook, snapshot: runSnapshot, mcp: runMcp };
 if (!cmd || cmd === '-h' || cmd === '--help' || !table[cmd]) { usage(); process.exit(cmd && cmd !== '-h' && cmd !== '--help' ? 2 : 0); }
-try { process.exit(table[cmd]()); }
+// The commands that start a server are async; the rest return their exit code
+// directly. `await` takes both, and the exit code stays the whole contract.
+try { process.exit(await table[cmd]()); }
 catch (e) { process.stderr.write(`canon: ${e && e.message || e}\n`); process.exit(1); }

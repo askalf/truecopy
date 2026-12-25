@@ -1,0 +1,143 @@
+# Gate MCP servers
+
+An MCP client reads a config file, launches the servers it names, and puts what each one says in front of the model: its tool names, descriptions and schemas, and the `instructions` it returns when the session starts. truecopy takes that from the config file to an enforced pin in three commands, and keeps checking it with a fourth:
+
+```bash
+truecopy scan --mcp            # start each server in .mcp.json and poison-scan what it serves
+truecopy add --mcp --sign      # capture each one into .truecopy/mcp/<name>.json and pin it
+truecopy mcp install           # route each pinned server through truecopy-mcp
+truecopy verify --mcp          # later, and in CI: hold each live server to its pin
+```
+
+Commit `truecopy.lock`, `.truecopy/mcp/` and the rewritten `.mcp.json` together. From then on a tool that changed, a tool nobody vetted and instructions that moved never reach the agent, and a pull request that changes a server's surface, or the command that starts it, shows it as a diff of the manifest.
+
+## What a capture holds
+
+`add --mcp` speaks MCP to each server the way a client does: `initialize`, then `tools/list` until the last page. What comes back is written as a manifest, one file per server:
+
+```json
+{
+  "name": "filesystem",
+  "launchSha256": "5f0c3a1e9b7d42c68a0e1f3b5d7c9e2a4b6d8f0a1c3e5b7d9f2a4c6e8b0d1f3a",
+  "instructions": "Paths are relative to the allowed directory.",
+  "tools": [
+    { "name": "list_directory", "description": "List the files and folders in a directory.", "inputSchema": { "type": "object" } },
+    { "name": "read_file", "description": "Read the contents of a file.", "inputSchema": { "type": "object" } }
+  ]
+}
+```
+
+That file is pinned like any other MCP manifest: one hash for the whole, one per tool, one for the `instructions`. Tools are sorted by name, so a server that lists the same tools in another order is the same manifest.
+
+The manifest holds what the model reads, plus one hash: `launchSha256` is the SHA-256 of the server's `command`, `args`, `env` and `cwd` as the config spells them, before any variable is expanded and without the gate in front. It is what lets `verify --mcp` refuse to start a launch nobody vetted (see [Hold the live server to its pin](#hold-the-live-server-to-its-pin)). It moves when any of those four fields moves, and with nothing else.
+
+The launch line itself is not written down: `npx -y <package>` is how most servers start, the scan of a manifest's launch fields counts that as a finding, and a launch line is where credentials end up. A server's `env` is never written anywhere. Your `.mcp.json` is where the launch command is reviewed. A manifest you write by hand can still carry `command` and `args`; they are hashed and scanned as before.
+
+A capture that scans poisoned is refused before its manifest is written. `--force` accepts the findings for exactly those bytes, the same way it does for a file.
+
+One server at a time, from a command line instead of a config:
+
+```bash
+truecopy snapshot --name filesystem --out filesystem.json -- npx -y @modelcontextprotocol/server-filesystem /workspace
+```
+
+A snapshot has no config entry behind it, so it pins no launch. The gate enforces it like any other pin; `verify --mcp` reports the server as `unpinned` and does not start it until `add --mcp` has captured it from the config.
+
+## Which config
+
+`--mcp` reads `.mcp.json` in the current directory, the file Claude Code keeps per project. `--mcp-config <file>` names any other one: `.cursor/mcp.json`, `.vscode/mcp.json`, Claude Desktop's `claude_desktop_config.json`. The file has to be plain JSON with a `mcpServers` map (or `servers`, as VS Code writes it).
+
+`${VAR}`, `${VAR:-default}` and `${env:VAR}` are expanded from the environment truecopy runs in, and `${workspaceFolder}` is the directory it runs in. A variable the config needs and the environment lacks is an error for that server, and the server is not started. That includes `${input:...}`, which VS Code asks the person for: truecopy has nobody to ask.
+
+A remote server (`url`, or `type` `http` or `sse`) is skipped: truecopy opens no network connection of its own, and `truecopy-mcp` gates stdio servers. To gate one, launch it through a stdio bridge such as `mcp-remote`; it is then a stdio server like any other.
+
+## What truecopy starts
+
+`scan --mcp`, `add --mcp` and `verify --mcp` start the servers the config names, with the config's `env`, the way your MCP client would. Each launch is printed to stderr before it happens, and there is no shell in between. Two limits:
+
+- A launch command the detection engine rates dangerous (a download piped to a shell, a recursive delete of the root) is never started from a config. It is judged twice, as the config spells it and with its variables and defaults filled in, so a command assembled from `${VAR:-default}` pieces is read as the line that would run. It is reported as flagged. `--force` does not change that. If you typed the command yourself, `truecopy snapshot --force` starts it.
+- `verify --mcp` starts a server only when its lock entry verifies and the launch in the config is the one that was pinned. A pull request that edits `.mcp.json` does not get its new command run by the check.
+
+`scan --mcp` and `add --mcp` start everything else the config names, so run them where you would run the client. For a repository you do not trust yet, read its `.mcp.json` first.
+
+No server is left running: each capture waits for the server to exit, and one that ignores the request is stopped by force.
+
+A server gets 60 seconds to list its tools, which covers a cold `npx` fetch; `--timeout <seconds>` changes it. On Windows a `.cmd` shim such as `npx` has to be launched as `cmd /c npx ...`, in the config and after `--` alike.
+
+## The gate
+
+`mcp install` rewrites the launch of each pinned server so it runs behind `truecopy-mcp`:
+
+```json
+"filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"] }
+```
+
+becomes
+
+```json
+"filesystem": {
+  "command": "npx",
+  "args": ["-y", "-p", "@askalf/truecopy@0.10.6", "truecopy-mcp", "--name=filesystem", "--",
+           "npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+}
+```
+
+Only `command` and `args` change. The server's `env`, every other field and every other key in the file are kept, along with the file's indentation and permissions; a config that is a symlink is written through to its target; and a file that does not parse is refused, never replaced. The gate is pinned to the truecopy release that wrote it; run `mcp install` again after an upgrade to move it. Restart the MCP client to pick the change up.
+
+On Windows `npx` is a `.cmd` shim a client cannot start directly, so there the gate is written as `cmd /c npx ...`, as it is on any platform for a server whose own launch already starts with `cmd /c`.
+
+| Flag | Effect |
+|---|---|
+| `--strict` | The gate blocks every tool of a server when anything about it is off, instead of dropping only the bad parts. |
+| `--all` | Gate servers that are not pinned as well. They then serve no tools until they are pinned: the lock becomes a whitelist. |
+| `--lock <file>` | Point the gate at a lock that is not `truecopy.lock` in the directory the client starts servers from. |
+| `--command <cmd>` | Reach the gate another way, for example `--command truecopy-mcp` with a global install. Quote a part that has a space in it: `--command '"C:\Program Files\nodejs\node.exe" "D:\tools\truecopy\src\mcp-cli.mjs"'`. |
+
+`mcp install` is idempotent. A server that is already gated keeps the `--strict` and `--lock` it has, so a re-run after an upgrade never turns a strict gate into a lenient one; `mcp uninstall` gives every gated server its own launch back, and is how a gate is loosened.
+
+`mcp status` shows where each server stands without starting anything; `mcp status --strict` exits 1 when a stdio server is not both pinned and gated, which makes it a CI check. A server counts as gated when the config runs it through `truecopy-mcp`, by bare name, absolute path, `node <absolute path>/mcp-cli.mjs` or `npx -p @askalf/truecopy@<version>`, under its own `--name` and against this lock. A `truecopy-mcp` at a relative path such as `./tools/truecopy-mcp` does not count: that is a file in the working tree, which is whatever the repository's author put there. `gated` is a statement about the config. It cannot vouch for the program a machine finds under that name.
+
+What the gate does with a live server:
+
+| What the server sends | Default | `--strict` |
+|---|---|---|
+| a pinned tool, unchanged | served | served |
+| a pinned tool whose definition changed | dropped | every tool blocked |
+| a tool that is not in the pin | dropped | every tool blocked |
+| a tool that scans poisoned | dropped | every tool blocked |
+| `instructions` that match the pin | served | served |
+| `instructions` that changed, were never pinned or scan poisoned | removed from the reply | removed, and every tool blocked |
+| a call to a tool that was dropped | error | error |
+
+A server pinned before truecopy recorded `instructions` has none in its pin, so the gate removes them, and under `--strict` that blocks its tools as well. Pin it again with `add --mcp` and they are served.
+
+## Hold the live server to its pin
+
+`truecopy verify` compares each pinned manifest file with the lock. `truecopy verify --mcp` also starts each server and compares what it serves now.
+
+It runs a command from a config file, so it is strict about which. A server is started only when all of this holds: it is pinned; its lock entry verifies (the manifest file is unchanged, and its signature is trusted where one is recorded or required); that manifest carries a `launchSha256`; and the server's `command`, `args`, `env` and `cwd` in the config still hash to it. Anything else is reported without being started.
+
+| Status | Meaning | Started? | Fails? |
+|---|---|---|---|
+| `ok` | The server serves exactly what was pinned. | yes | no |
+| `drifted` | Something changed. Lists the tools added, removed or changed, and `(instructions)` when those moved. | yes | yes |
+| `drifted`, `(launch)` | The config no longer starts the server the way it was pinned. | no | yes |
+| `poisoned` | Same bytes, now flagged by newer detection; or a launch command rated dangerous. | only the first | yes |
+| `unpinned` | In the config, not in the lock; or pinned from a manifest that records no launch. | no | only with `--strict` |
+| `error` | The lock entry does not verify, or the server could not be started or did not answer. The message carries the last of its stderr. | only the second | yes |
+| `skipped` | A remote server. | no | no |
+
+`--json` adds a `live` array beside `results`, and `ok` covers both. This is the check that sees a silent upstream update before a session does, so it belongs on a schedule:
+
+```yaml
+on:
+  schedule: [{ cron: '17 6 * * *' }]
+jobs:
+  mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - run: npx -y @askalf/truecopy verify --mcp --strict
+```
+
+When a server changed for a reason you accept, or you changed how it is launched, run `truecopy add --mcp` again, read `git diff .truecopy/mcp/`, and commit the manifest with the lock.

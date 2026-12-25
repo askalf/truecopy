@@ -1,0 +1,80 @@
+// Fuzz the two places truecopy reads an MCP surface it did not write: the
+// runtime gate over a live server's replies, and the launch line of a client
+// config. The contracts:
+//   - inspectServer never throws, and never forwards an `instructions` member
+//     that is not the exact text the lock pinned, whatever shape the reply or
+//     the lock entry takes.
+//   - unwrapLaunch never throws, and what it reports as the server's own launch
+//     is always a suffix of the launch it was given: it can strip a wrapper, it
+//     cannot invent a command.
+import { inspectServer } from '../src/mcp.mjs';
+import { unwrapLaunch, splitCommand } from '../src/mcp-config.mjs';
+import { sha256 } from '../src/hash.mjs';
+
+const PINNED = 'Call read_file with an absolute path.';
+
+export function fuzz(data) {
+  const s = data.toString('utf8');
+  const lines = s.split('\n');
+
+  const entries = [
+    null,
+    { verdict: 'clean', parts: null },
+    { verdict: 'clean', parts: { '(instructions)': sha256(PINNED) } },
+    { verdict: 'flagged', parts: Object.assign(Object.create(null), { '(instructions)': sha256(s) }) },
+    { verdict: 'clean', parts: { '(instructions)': s } },
+  ];
+  let fuzzed;
+  try { fuzzed = JSON.parse(s); } catch { fuzzed = s; }
+  const replies = [
+    { jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-06-18', instructions: s } },
+    { jsonrpc: '2.0', id: 1, result: { instructions: fuzzed, tools: [{ name: lines[0], description: s }] } },
+    { jsonrpc: '2.0', id: 1, result: fuzzed },
+    [{ jsonrpc: '2.0', id: 1, result: { instructions: s } }, fuzzed],
+    fuzzed,
+  ];
+  for (const entry of entries) {
+    for (const strict of [false, true]) {
+      for (const reply of replies) {
+        const state = { blocked: new Set(), allowedNames: new Set(), listed: false };
+        const r = inspectServer(JSON.stringify(reply), state, { entry, strict });
+        if (!r || r.forward === undefined) continue;
+        const out = JSON.parse(r.forward);
+        for (const m of Array.isArray(out) ? out : [out]) {
+          const res = m && m.result;
+          if (!res || typeof res !== 'object' || Array.isArray(res) || !Object.hasOwn(res, 'instructions')) continue;
+          const text = res.instructions;
+          if (text === '') continue;
+          const pinned = entry && entry.parts && typeof entry.parts === 'object' ? entry.parts['(instructions)'] : undefined;
+          if (typeof text !== 'string' || pinned !== sha256(text)) {
+            throw new Error(`the gate forwarded instructions the lock does not pin: ${JSON.stringify(text).slice(0, 200)}`);
+          }
+        }
+      }
+    }
+  }
+
+  // The config's launch line: the first input line is the command, the rest its args.
+  const [command = '', ...args] = lines;
+  for (const [c, a] of [[command, args], ['npx', ['-y', '-p', '@askalf/truecopy', 'truecopy-mcp', ...args]], ['truecopy-mcp', args]]) {
+    const u = unwrapLaunch(c, a);
+    if (typeof u.wrapped !== 'boolean' || typeof u.command !== 'string' || !Array.isArray(u.args)) {
+      throw new Error('unwrapLaunch returned a malformed shape');
+    }
+    const given = [String(c), ...a.map(String)];
+    const own = [u.command, ...u.args];
+    const suffix = given.slice(given.length - own.length);
+    if (own.length > given.length || own.some((t, i) => t !== suffix[i])) {
+      throw new Error(`unwrapLaunch invented a launch: ${JSON.stringify(own).slice(0, 200)}`);
+    }
+    if (u.wrapped && (!u.gate || given[given.length - own.length - 1] !== '--')) {
+      throw new Error('unwrapLaunch reported a wrap with no gate separator in front of the server launch');
+    }
+  }
+  // A gate named by a relative path is a file in the working tree, never the gate.
+  if (unwrapLaunch(`./${command}`, ['--name=x', '--', 'srv']).wrapped || unwrapLaunch(`x/${command}`, ['--name=x', '--', 'srv']).wrapped) {
+    throw new Error(`unwrapLaunch took a relative path for the gate: ${JSON.stringify(command).slice(0, 200)}`);
+  }
+  // `mcp install --command` text: never throws, and splits into strings.
+  if (splitCommand(s).some((t) => typeof t !== 'string')) throw new Error('splitCommand returned a part that is not a string');
+}

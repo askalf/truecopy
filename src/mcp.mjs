@@ -6,7 +6,7 @@
 // Where warden-mcp firewalls what a tool DOES, canon-mcp gates what tools EXIST.
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { gateTools, toolHash } from './gate.mjs';
+import { gateTools, gateInstructions, toolHash } from './gate.mjs';
 import { readLock, resolveLock } from './lock.mjs';
 
 const blockReply = (id, name) =>
@@ -55,15 +55,36 @@ export function inspectClient(line, state) {
   return { forward: line };
 }
 
+// The `instructions` a server returns from `initialize` reach the model too: a
+// client adds them to its prompt next to the tool descriptions. They are held to
+// the pin like a tool. Any result carrying an `instructions` member is checked,
+// not only the reply to a tracked initialize id, for the reason tools are: a
+// server chooses what it sends and when. Text that is not vetted is removed and
+// the rest of the reply goes on, so the session still starts; under --strict it
+// also blocks every tool, like any other problem. A value that is not a string
+// has no place in the protocol and is removed without a verdict.
+function gateInstructionsMsg(msg, state, opts) {
+  const result = msg && msg.result;
+  if (!result || typeof result !== 'object' || Array.isArray(result) || !Object.hasOwn(result, 'instructions')) return;
+  const text = result.instructions;
+  if (text === '') return;
+  const status = typeof text === 'string' ? gateInstructions(text, opts.entry) : 'malformed';
+  if (status === 'vetted') return;
+  delete result.instructions;
+  state.instructionsDropped = true;
+  opts.onWarn?.(`dropped the server's instructions (${status})`);
+}
+
 // Gate ONE server→client message in place: strip any tools array down to the
 // vetted set and record vetted/blocked names. Non-tools messages pass through
 // (their pending id is cleared). Extracted so a JSON-RPC batch can gate each
 // element instead of forwarding the array raw.
 function gateServerMsg(msg, state, opts) {
+  gateInstructionsMsg(msg, state, opts);
   const isToolsResult = msg && msg.result && Array.isArray(msg.result.tools);
   if (!isToolsResult) return msg;
   const { allowed, report } = gateTools(msg.result.tools, opts.entry);
-  const blockAll = opts.strict && report.some((r) => r.status !== 'vetted'); // strict: any problem → block the whole server
+  const blockAll = opts.strict && (state.instructionsDropped || report.some((r) => r.status !== 'vetted')); // strict: any problem → block the whole server
   for (const r of report) if (r.status !== 'vetted') { state.blocked.add(r.tool); opts.onWarn?.(`${blockAll ? 'strict — blocking all (' : 'dropped '}${r.tool} (${r.status})${blockAll ? ')' : ''}`); }
   const keep = blockAll ? new Set() : allowed;   // allowed is now a Set of hashes
   const kept = msg.result.tools.filter((t) => t && typeof t === 'object' && keep.has(toolHash(t)));
@@ -108,6 +129,10 @@ export function runGate({ command, args = [], lockPath = resolveLock(), name = n
   const entry = pickEntry(readLock(lockPath), name);
   if (!entry) warn(`no pinned ${name ? '"' + name + '" ' : ''}MCP entry in ${lockPath} — every tool will be treated as unvetted (canon add it first)`);
   const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'inherit'] });
+  // A command that cannot start (not on PATH, not executable) emits `error`, and
+  // with no listener that is an uncaught exception and a stack trace in the
+  // client's log. Say what failed and exit the way a shell does.
+  child.on('error', (e) => { warn(`could not start ${command}: ${e && e.message || e}`); process.exit(127); });
   const state = { blocked: new Set(), allowedNames: new Set(), listed: false };
   const opts = { entry, strict, onWarn: warn };
 

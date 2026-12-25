@@ -21,6 +21,7 @@ test('package-lock.json carries the package.json version', () => {
 test('documented pins name the package.json version', () => {
   const pins = [
     ['docs/commands.md', /@askalf\/truecopy@(\d+\.\d+\.\d+)/g],
+    ['docs/mcp.md', /@askalf\/truecopy@(\d+\.\d+\.\d+)/g],
     ['docs/claude-code.md', /github:askalf\/truecopy#v(\d+\.\d+\.\d+)/g],
     ['.github/ISSUE_TEMPLATE/bug.yml', /placeholder: '(\d+\.\d+\.\d+) /g],
     ['.github/ISSUE_TEMPLATE/false-positive.yml', /placeholder: '(\d+\.\d+\.\d+) /g],
