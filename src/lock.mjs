@@ -180,6 +180,16 @@ function acquire(p, { waitMs = GUARD_WAIT_MS, staleMs = GUARD_STALE_MS } = {}) {
   }
 }
 
+/** Run `fn` while holding the guard for `p`, so no other truecopy process can be
+ *  inside the same section for the same file. For read-modify-write sequences
+ *  on files other than the lock (a manifest that is replaced and then pinned).
+ *  Not reentrant, like updateLock. */
+export function withGuard(p, fn, opts = {}) {
+  const g = acquire(p, opts);
+  try { return fn(); }
+  finally { try { fs.unlinkSync(g); } catch {} }
+}
+
 /** Read the lock, hand it to `mutate`, and write it back — with no other
  *  truecopy process able to interleave.
  *

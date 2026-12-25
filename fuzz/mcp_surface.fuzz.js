@@ -72,8 +72,14 @@ export function fuzz(data) {
     }
   }
   // A gate named by a relative path is a file in the working tree, never the gate.
-  if (unwrapLaunch(`./${command}`, ['--name=x', '--', 'srv']).wrapped || unwrapLaunch(`x/${command}`, ['--name=x', '--', 'srv']).wrapped) {
-    throw new Error(`unwrapLaunch took a relative path for the gate: ${JSON.stringify(command).slice(0, 200)}`);
+  for (const platform of ['linux', 'win32']) {
+    if (unwrapLaunch(`./${command}`, ['--name=x', '--', 'srv'], { platform }).wrapped || unwrapLaunch(`x/${command}`, ['--name=x', '--', 'srv'], { platform }).wrapped) {
+      throw new Error(`unwrapLaunch took a relative path for the gate (${platform}): ${JSON.stringify(command).slice(0, 200)}`);
+    }
+    // what is the gate by Linux rules is the gate by Windows rules too, never the reverse only
+    if (platform === 'linux' && unwrapLaunch(command, args, { platform }).wrapped && !unwrapLaunch(command, args, { platform: 'win32' }).wrapped && !/[:]/.test(lines.join(''))) {
+      throw new Error(`a launch gated by Linux path rules is not gated by Windows rules: ${JSON.stringify(lines).slice(0, 200)}`);
+    }
   }
   // Config variables: never throws, and what is not a variable comes back as it was.
   const ex = expandVars(s, { env: { A: '1' }, cwd: '/w' });

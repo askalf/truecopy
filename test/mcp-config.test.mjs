@@ -67,16 +67,49 @@ test('unwrapLaunch recognises the gate however truecopy is reached', () => {
     ['truecopy-mcp', '--name', 'fs', '--', 'srv'],
     ['canon-mcp', '--name=fs', '--', 'srv'],
     ['/usr/local/bin/truecopy-mcp', '--name=fs', '--', 'srv'],
-    ['C:\\Users\\me\\AppData\\npm\\truecopy-mcp.cmd', '--name=fs', '--', 'srv'],
     ['node', '/repo/src/mcp-cli.mjs', '--name=fs', '--', 'srv'],
     ['npx', '--yes', '--package=github:askalf/truecopy#v1.0.0', 'truecopy-mcp', '--name=fs', '--', 'srv'],
     ['npx', '-y', '-p', '@askalf/truecopy@0.11.0', 'truecopy-mcp', '--name=fs', '--', 'srv'],
-    ['C:\\nodejs\\node.exe', 'D:\\repo\\src\\mcp-cli.mjs', '--name=fs', '--', 'srv'],
     ['cmd', '/c', 'npx', '-y', '-p', '@askalf/truecopy', 'truecopy-mcp', '--name=fs', '--', 'srv'],
   ]) {
-    const u = unwrapLaunch(command, args);
-    assert.deepEqual([u.wrapped, u.command, u.args, u.gate.name], [true, 'srv', [], 'fs'], [command, ...args].join(' '));
+    for (const platform of ['linux', 'darwin', 'win32']) {
+      const u = unwrapLaunch(command, args, { platform });
+      assert.deepEqual([u.wrapped, u.command, u.args, u.gate.name], [true, 'srv', [], 'fs'], `${platform}: ${[command, ...args].join(' ')}`);
+    }
   }
+});
+
+test('unwrapLaunch reads a path by the rules of the platform the config is used on', () => {
+  const tail = ['--name=fs', '--', 'srv'];
+  const wrapped = (platform, command, ...args) => unwrapLaunch(command, [...args, ...tail], { platform }).wrapped;
+  // Windows paths are absolute on Windows ...
+  for (const [command, ...args] of [
+    ['C:\\Users\\me\\AppData\\npm\\truecopy-mcp.cmd'],
+    ['C:\\nodejs\\node.exe', 'D:\\repo\\src\\mcp-cli.mjs'],
+    ['node', 'C:/tools/mcp-cli.mjs'],
+    ['\\\\server\\share\\truecopy-mcp.exe'],
+    ['C:\\Windows\\System32\\cmd.exe', '/c', 'npx', '-y', '-p', '@askalf/truecopy', 'truecopy-mcp'],
+  ]) {
+    assert.equal(wrapped('win32', command, ...args), true, [command, ...args].join(' '));
+    // ... and on Linux `C:/tools/mcp-cli.mjs` is a file under a directory named
+    // `C:` in the checkout, which a repository can ship: never the gate there
+    assert.equal(wrapped('linux', command, ...args), false, `linux: ${[command, ...args].join(' ')}`);
+    assert.equal(wrapped('darwin', command, ...args), false);
+  }
+  // relative on both, each in its own spelling
+  for (const [command, ...args] of [
+    ['C:truecopy-mcp'],                       // a drive with no root: relative to a directory on it
+    ['evil\\truecopy-mcp'],
+    ['node', 'C:mcp-cli.mjs'],
+    ['node', '..\\mcp-cli.mjs'],
+    ['./truecopy-mcp'],
+  ]) {
+    for (const platform of ['linux', 'win32']) assert.equal(wrapped(platform, command, ...args), false, `${platform}: ${[command, ...args].join(' ')}`);
+  }
+  // the default is the machine this runs on
+  assert.equal(unwrapLaunch('node', ['C:/tools/mcp-cli.mjs', ...tail]).wrapped, process.platform === 'win32');
+  assert.equal(isGatePrefix(['node', 'C:/tools/mcp-cli.mjs'], { platform: 'linux' }), false);
+  assert.equal(isGatePrefix(['node', 'C:/tools/mcp-cli.mjs'], { platform: 'win32' }), true);
 });
 
 test('unwrapLaunch does not call a launch gated because "truecopy-mcp" is among its arguments', () => {

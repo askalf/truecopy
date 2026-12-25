@@ -9,7 +9,7 @@ import { scan, pin, unpin, verify, diff, readLock, resolveLock, ensureKey, keyId
 import { discoverClaudeSkills, discoverClaudePluginSkills, discoverMarketplaceSkills, resolveClaudeSkill } from './claude.mjs';
 import { readMcpConfig, splitCommand, DEFAULT_MCP_CONFIG, DEFAULT_MANIFEST_DIR } from './mcp-config.mjs';
 import { captureServer, buildManifest, DEFAULT_CAPTURE_TIMEOUT_MS } from './snapshot.mjs';
-import { captureConfigServer, scanLaunch, manifestPaths, writeManifest, replaceManifest, manifestOwner, verifyLive, mcpStatus, gateConfig, ungateConfig } from './mcp-live.mjs';
+import { captureConfigServer, scanLaunch, manifestPaths, writeManifest, replaceManifest, verifyLive, mcpStatus, gateConfig, ungateConfig } from './mcp-live.mjs';
 
 // This build's version — so `hook install` can PIN the gate command to a git tag
 // (a released version always has one) instead of fetching an unpinned ref at every
@@ -262,15 +262,14 @@ async function addLive({ sign, force }, opts) {
       continue;
     }
     try {
-      const owner = manifestOwner(readLock(lockPath), file, r.name);
-      if (owner) throw new Error(`${file} is the pinned source of "${owner}": writing this server's manifest there would turn that pin into a drift. Choose another directory with --manifests`);
       // The new manifest replaces the old one only together with its pin: if the
       // pin fails (a signing key that does not load), the old file is put back.
+      // It replaces nothing but an MCP pin of this name (see pinConflict).
       const p = replaceManifest(file, r.manifest, () => {
         const done = pin(file, { lockPath, sign, force, name: r.name });
         if (!done.ok) throw new Error(`not pinned: ${done.reason}`);
         return done;
-      });
+      }, { lockPath, name: r.name });
       out(`${mark.ok} pinned ${c(C.bold, p.name)} ${c(C.dim, p.hash.slice(0, 12))}${c(C.dim, ` · ${r.manifest.tools.length} tools · ${file}`)}${p.signed ? c(C.dim, ' · signed') : ''}`);
     } catch (e) { out(`${c(C.red, '✗')} ${r.name}: ${e.message}`); bad++; }
   }
@@ -348,6 +347,7 @@ async function runVerify() {
     const acc = r.accepted ? c(C.yel, ' · accepted findings (--force pin)') : '';
     out(`${mark[r.status] || '?'} ${c(C.bold, r.name)}  ${r.status}${sig}${acc}`);
     if (r.status === 'drifted') out(c(C.dim, `      ${summary(r)}`));
+    if (r.lockEdited) out(c(C.dim, '      the manifest is the pinned one, but the part hashes in the lock are not its own: the lock was edited after the pin. Pin it again to repair the lock'));
     if (r.status === 'untrusted') out(c(C.dim, `      key ${r.keyId} not trusted — canon trust add <pubkey> --name <publisher>`));
     if (r.requiredSignature) out(c(C.dim, `      --require-signed: no trusted signature — sign it (canon add --sign) and trust the key`));
     if (r.status === 'poisoned') {

@@ -39,6 +39,23 @@ function partsOf(skill) {
   return { [skill.name]: sha256(skill.hashInput) };
 }
 
+// Which parts of a lock entry disagree with the manifest it pins, in diffParts'
+// shape, or null when none do. Every part the lock holds has to be one the
+// manifest has, with the same hash. A part the manifest has and the lock lacks
+// is not a disagreement: a pin made before a part existed has none, and the
+// gate treats what is not pinned as unvetted. `(manifest)` is left alone: the
+// gate never reads it.
+function editedParts(pinned, actual) {
+  if (!pinned || typeof pinned !== 'object') return null;
+  const removed = [], changed = [];
+  for (const k of Object.keys(pinned)) {
+    if (k === '(manifest)') continue;
+    if (!Object.hasOwn(actual, k)) removed.push(k);
+    else if (actual[k] !== pinned[k]) changed.push(k);
+  }
+  return removed.length || changed.length ? { added: [], removed, changed } : null;
+}
+
 /** Scan a source for poisoning. → { skill, verdict, findings } */
 export function scan(source) {
   const skill = loadSkill(source);
@@ -112,6 +129,14 @@ function verifyOne(name, entry, trust) {
   // parts:null — the default only fills `undefined`, so `k in null` would throw an
   // uncaught TypeError up through verify() (diff() already guards this the same way).
   if (hash !== entry.hash) return { name, status: 'drifted', source: entry.source, ...diffParts(entry.parts || {}, partsOf(skill)) };
+  // The runtime gate serves a tool, or a server's instructions, on the strength
+  // of the part hashes in the lock, and a signature covers `hash` alone. So an
+  // MCP entry whose parts are not the manifest's own is an edited lock: the
+  // pinned file is intact, but the gate would enforce something nobody pinned.
+  if (skill.kind === 'mcp') {
+    const edited = editedParts(entry.parts, partsOf(skill));
+    if (edited) return { name, status: 'drifted', source: entry.source, lockEdited: true, ...edited };
+  }
   const s = scanSkill(skill);
   // A `--force` pin recorded verdict:'flagged' — the human read these exact bytes
   // and accepted the findings, so an UNCHANGED artifact doesn't re-fail on them.

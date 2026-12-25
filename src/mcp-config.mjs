@@ -19,20 +19,28 @@ import { isSigningKeyName } from './sign.mjs';
 
 export const DEFAULT_MCP_CONFIG = '.mcp.json';
 
-const baseName = (t) => String(t).split(/[\\/]/).pop();
+// Paths are read by the rules of the platform the config is used on (this one,
+// unless a caller says otherwise). `C:/tools/mcp-cli.mjs` is an absolute path on
+// Windows; on Linux it is a file under a directory named `C:` in the working
+// tree, and a repository can ship one.
+const WINDOWS = 'win32';
+const baseName = (t, platform) => String(t).split(platform === WINDOWS ? /[\\/]/ : /\//).pop();
+const isAbsolute = (t, platform) => (platform === WINDOWS ? /^([\\/]|[A-Za-z]:[\\/])/.test(t) : t.startsWith('/'));
+// A bare name has no directory in it: no separator, and on Windows no drive
+// either (`C:tool` is relative to a directory on that drive).
+const isBare = (t, platform) => (platform === WINDOWS ? !/[\\/:]/.test(t) : !t.includes('/'));
 // A bare name is found on PATH and an absolute path is a place on this machine.
 // A relative path with a directory in it (`./tools/truecopy-mcp`) points into the
 // working tree, which for a config that arrived with a repository is whatever
 // that repository's author put there. No program on the way to the gate may be
 // named that way: not the gate, and not the cmd, node or npx in front of it.
-const isAbsolute = (t) => /^([\\/]|[A-Za-z]:[\\/])/.test(t);
-const bareOrAbsolute = (t) => !/[\\/]/.test(t) || isAbsolute(t);
-const programIs = (t, name) => new RegExp(`^${name}(\\.(cmd|exe))?$`, 'i').test(baseName(t)) && bareOrAbsolute(t);
+const bareOrAbsolute = (t, platform) => isBare(t, platform) || isAbsolute(t, platform);
+const programIs = (t, name, platform) => new RegExp(`^${name}(\\.(cmd|exe))?$`, 'i').test(baseName(t, platform)) && bareOrAbsolute(t, platform);
 // The gate's own executable: the installed bin (or a Windows shim of it) ...
-const isGateExe = (t) => programIs(t, '(truecopy-mcp|canon-mcp)');
+const isGateExe = (t, platform) => programIs(t, '(truecopy-mcp|canon-mcp)', platform);
 // ... or the module in a checkout, which is a file and so has to be an absolute
 // path: `node mcp-cli.mjs` runs whatever file of that name is in the directory.
-const isGateModule = (t) => /^mcp-cli\.mjs$/i.test(baseName(t)) && isAbsolute(t);
+const isGateModule = (t, platform) => /^mcp-cli\.mjs$/i.test(baseName(t, platform)) && isAbsolute(t, platform);
 
 const isObject = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
 
@@ -42,7 +50,7 @@ const isObject = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
 // machines. Mirroring the server's own form keeps a committed config working
 // wherever it worked before, whichever OS ran `mcp install`.
 export function launchesViaCmd(command, args = []) {
-  return /^cmd(\.exe)?$/i.test(baseName(command)) && /^\/c$/i.test(String(args[0] ?? ''));
+  return /^cmd(\.exe)?$/i.test(baseName(command, WINDOWS)) && /^\/c$/i.test(String(args[0] ?? ''));
 }
 
 // The package, at no version or at a release: `@1.2.3` on npm, `#v1.2.3` on
@@ -57,14 +65,14 @@ const TRUECOPY_PKG = /^(@askalf\/truecopy(@\d+\.\d+\.\d+)?|github:askalf\/trueco
 // Anything else is some other program that merely has "truecopy-mcp" among its
 // arguments, and reporting that server as gated would be the gate vouching for a
 // launcher it never looked at.
-function gateIndex(tokens) {
+function gateIndex(tokens, platform) {
   let i = 0;
-  if (programIs(tokens[0], 'cmd') && /^\/c$/i.test(tokens[1] ?? '')) i = 2;
+  if (programIs(tokens[0], 'cmd', platform) && /^\/c$/i.test(tokens[1] ?? '')) i = 2;
   const head = tokens[i];
   if (head === undefined) return -1;
-  if (isGateExe(head) || isGateModule(head)) return i;
-  if (programIs(head, 'node')) return tokens[i + 1] !== undefined && isGateModule(tokens[i + 1]) ? i + 1 : -1;
-  if (!programIs(head, 'npx')) return -1;
+  if (isGateExe(head, platform) || isGateModule(head, platform)) return i;
+  if (programIs(head, 'node', platform)) return tokens[i + 1] !== undefined && isGateModule(tokens[i + 1], platform) ? i + 1 : -1;
+  if (!programIs(head, 'npx', platform)) return -1;
   let pkg = false;
   for (let j = i + 1; j < tokens.length; j++) {
     const a = tokens[j];
@@ -104,12 +112,13 @@ function gateFlags(flags) {
  * nothing behind it is the standalone server: an ordinary server, not a wrap.
  *
  * This reads how a config is WRITTEN. It cannot tell whether the program found
- * under the name `truecopy-mcp` on some machine is truecopy.
+ * under the name `truecopy-mcp` on some machine is truecopy. `platform` says
+ * whose path rules apply: the machine the config is used on.
  */
-export function unwrapLaunch(command, args = []) {
+export function unwrapLaunch(command, args = [], { platform = process.platform } = {}) {
   const tokens = [String(command), ...args.map(String)];
   const asIs = { wrapped: false, command: tokens[0], args: tokens.slice(1), gate: null };
-  const at = gateIndex(tokens);
+  const at = gateIndex(tokens, platform);
   if (at < 0) return asIs;
   const sep = tokens.indexOf('--', at + 1);
   if (sep < 0 || sep === tokens.length - 1) return asIs;
@@ -122,9 +131,9 @@ export function unwrapLaunch(command, args = []) {
  * Whether `prefix` is a way to run the gate that unwrapLaunch will recognise
  * again, with no flag of its own: `mcp install` adds the flags.
  */
-export function isGatePrefix(prefix) {
+export function isGatePrefix(prefix, { platform = process.platform } = {}) {
   if (!Array.isArray(prefix) || !prefix.length) return false;
-  const u = unwrapLaunch(prefix[0], [...prefix.slice(1), '--', 'x']);
+  const u = unwrapLaunch(prefix[0], [...prefix.slice(1), '--', 'x'], { platform });
   return u.wrapped && u.gate.name === null && u.gate.lock === null && !u.gate.strict && u.command === 'x' && !u.args.length;
 }
 
@@ -157,7 +166,7 @@ export function wrapLaunch({ name, command, args = [], prefix, strict = false, l
  * Throws when the file is missing, does not parse, or holds no server map: the
  * caller asked for these servers by name, and "none found" would read as clean.
  */
-export function readMcpConfig(file = DEFAULT_MCP_CONFIG) {
+export function readMcpConfig(file = DEFAULT_MCP_CONFIG, { platform = process.platform } = {}) {
   let raw;
   try { raw = fs.readFileSync(file, 'utf8'); }
   catch (e) {
@@ -174,15 +183,15 @@ export function readMcpConfig(file = DEFAULT_MCP_CONFIG) {
   // would let an empty `mcpServers` hide every server VS Code launches from `servers`.
   if (maps.length > 1) throw new Error(`MCP config ${file} has both "mcpServers" and "servers": a client reads only one of them, and truecopy cannot tell which. Keep the one your client reads`);
   const key = maps[0];
-  const servers = Object.keys(json[key]).map((name) => describeServer(name, json[key][name]));
+  const servers = Object.keys(json[key]).map((name) => describeServer(name, json[key][name], platform));
   return { file, raw, json, key, servers };
 }
 
-function describeServer(name, raw) {
+function describeServer(name, raw, platform) {
   if (!isObject(raw)) return { name, kind: 'invalid', raw, reason: 'not an object' };
   if (typeof raw.command === 'string' && raw.command) {
     if (raw.args !== undefined && !Array.isArray(raw.args)) return { name, kind: 'invalid', raw, reason: '"args" is not an array' };
-    const launch = unwrapLaunch(raw.command, raw.args || []);
+    const launch = unwrapLaunch(raw.command, raw.args || [], { platform });
     return {
       name, kind: 'stdio', raw,
       command: launch.command, args: launch.args,

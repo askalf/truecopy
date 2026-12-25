@@ -8,6 +8,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { replaceManifest } from '../src/mcp-live.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(here, '..', 'src', 'cli.mjs');
@@ -540,6 +541,80 @@ test('mcp status compares the lock the gate actually opens, from the directory t
   assert.equal(p.run('mcp', 'status', '--strict', '--lock', 'ci/truecopy.lock').status, 0);
 });
 
+test('mcp status and install follow a symlinked cwd to where the gate really starts', { skip: process.platform === 'win32' }, () => {
+  // `api` is a link to `packages/api`. A gate started with cwd `api` is in
+  // packages/api, so `--lock=../truecopy.lock` opens packages/truecopy.lock:
+  // a file the same contributor can supply.
+  const own = ['node', 'server.js'];
+  const p = project({
+    lexical: { raw: { command: 'truecopy-mcp', args: ['--name=lexical', '--lock=../truecopy.lock', '--', ...own], cwd: 'api' } },
+    nowhere: { raw: { command: 'truecopy-mcp', args: ['--name=nowhere', '--', ...own], cwd: 'no-such-dir' } },
+  });
+  fs.mkdirSync(path.join(p.dir, 'packages', 'api'), { recursive: true });
+  fs.symlinkSync(path.join('packages', 'api'), path.join(p.dir, 'api'));
+  for (const name of ['lexical', 'nowhere']) {
+    fs.writeFileSync(path.join(p.dir, `${name}.json`), JSON.stringify({ name, tools: TOOLS }));
+    assert.equal(p.run('add', `${name}.json`).status, 0);
+  }
+  // the decoy lock, pinning the same name
+  assert.equal(p.run('add', 'lexical.json', '--lock', 'packages/truecopy.lock').status, 0);
+
+  const rows = Object.fromEntries(p.run('mcp', 'status', '--json').json().servers.map((s) => [s.name, s]));
+  assert.deepEqual([rows.lexical.gated, rows.lexical.mismatch], [false, 'the gate reads another lock: ../truecopy.lock']);
+  assert.deepEqual([rows.nowhere.gated, rows.nowhere.mismatch], [false, 'the directory the server starts in (no-such-dir) does not exist here']);
+  assert.equal(p.run('mcp', 'status', '--strict').status, 1);
+
+  // install writes the path from where the gate physically is, two levels down
+  fs.writeFileSync(path.join(p.dir, '.mcp.json'), JSON.stringify({ mcpServers: { lexical: { command: own[0], args: own.slice(1), cwd: 'api' } } }));
+  assert.equal(p.run('mcp', 'install', '--command', 'truecopy-mcp').status, 0);
+  assert.deepEqual(p.config().mcpServers.lexical.args, ['--name=lexical', '--lock=../../truecopy.lock', '--', ...own]);
+  assert.equal(p.run('mcp', 'status', '--strict').status, 0);
+});
+
+test('add --mcp does not replace a pinned skill that shares a server\'s name', () => {
+  // The name comes from the config, which somebody else may have written.
+  const p = project({ deploy: { tools: TOOLS } });
+  fs.mkdirSync(path.join(p.dir, 'skills', 'deploy'), { recursive: true });
+  fs.writeFileSync(path.join(p.dir, 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\ndescription: Deploy the service.\n---\nRun the deploy script.\n');
+  assert.equal(p.run('add', 'skills/deploy').status, 0);
+  const before = p.lock().skills.deploy;
+  assert.equal(before.kind, 'skill');
+
+  const r = p.run('add', '--mcp');
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /deploy: "deploy" is already pinned as a skill \(skills\/deploy\): add --mcp does not replace it/);
+  assert.deepEqual(p.lock().skills.deploy, before, 'the skill is still pinned, and still verified');
+  assert.ok(!fs.existsSync(path.join(p.dir, '.truecopy', 'mcp', 'deploy.json')), 'no manifest was written');
+  assert.equal(p.run('verify').status, 0);
+  // an MCP pin of that name is replaced as before
+  assert.equal(p.run('remove', 'deploy').status, 0);
+  assert.equal(p.run('add', '--mcp').status, 0);
+  assert.equal(p.run('add', '--mcp').status, 0);
+  assert.equal(p.lock().skills.deploy.kind, 'mcp');
+});
+
+test('replacing a manifest and pinning it is one section: a second run waits its turn', () => {
+  const dir = fs.mkdtempSync(path.join(baseDir, 'guard-'));
+  const file = path.join(dir, 'fs.json');
+  const one = { name: 'fs', tools: [TOOLS[0]] }, two = { name: 'fs', tools: TOOLS };
+  replaceManifest(file, one, () => 'pinned');
+  // another run is inside the section for this file
+  fs.writeFileSync(`${file}.guard`, JSON.stringify({ pid: 1, at: new Date().toISOString() }));
+  let committed = false;
+  assert.throws(() => replaceManifest(file, two, () => { committed = true; }, { guard: { waitMs: 300 } }), /timed out waiting for another truecopy process/);
+  assert.equal(committed, false, 'nothing was pinned from outside the section');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), one, 'and the file was not replaced');
+  // once it is released, the run goes through and leaves no guard behind
+  fs.rmSync(`${file}.guard`);
+  assert.equal(replaceManifest(file, two, () => 'pinned'), 'pinned');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), two);
+  assert.deepEqual(fs.readdirSync(dir), ['fs.json']);
+  // a pin that fails inside the section puts the file back and releases the guard
+  assert.throws(() => replaceManifest(file, one, () => { throw new Error('no key'); }), /no key/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), two);
+  assert.deepEqual(fs.readdirSync(dir), ['fs.json']);
+});
+
 test('a config with both server maps is refused by every command, not read as the empty one', () => {
   const p = project({ fs: { tools: TOOLS } });
   const real = p.config().mcpServers;
@@ -600,6 +675,15 @@ test('add --mcp does not write a manifest through a symlink', { skip: process.pl
   fs.mkdirSync(path.join(p.dir, '.truecopy', 'mcp'), { recursive: true });
   fs.symlinkSync(pkg, path.join(p.dir, '.truecopy', 'mcp', 'package.json'));
   assert.match(p.run('add', '--mcp').stdout, /\.truecopy\/mcp\/package\.json is a symlink/);
+  assert.equal(fs.readFileSync(pkg, 'utf8'), '{"name":"victim"}\n');
+
+  // the absolute spelling of the same directory is the same directory
+  fs.rmSync(path.join(p.dir, '.truecopy'), { recursive: true });
+  fs.mkdirSync(path.join(p.dir, '.truecopy'));
+  fs.symlinkSync('..', path.join(p.dir, '.truecopy', 'mcp'));
+  const abs = p.run('add', '--mcp', '--manifests', path.join(fs.realpathSync(p.dir), '.truecopy', 'mcp'));
+  assert.equal(abs.status, 1);
+  assert.match(abs.stdout, /\.truecopy\/mcp is a symlink/);
   assert.equal(fs.readFileSync(pkg, 'utf8'), '{"name":"victim"}\n');
 });
 

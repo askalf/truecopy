@@ -90,6 +90,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   the manifest's path and a file another pin names as its source, creates its
   temporary files exclusively, and puts the previous manifest back when the
   pin fails.
+- **`truecopy verify` checks the part hashes of an MCP pin against its
+  manifest.** The gate serves a tool or a server's instructions on the strength
+  of the per-part hashes in the lock, and a signature covers the manifest hash
+  only. A lock edited to vouch for different instructions, a changed tool or an
+  extra tool, with the manifest and its signature left alone, now verifies as
+  `drifted`. A part the lock lacks is not an edit.
+- **`add --mcp` replaces only an MCP pin.** A server whose name is already
+  pinned as a skill is refused; the name comes from the config.
 - **A config with both `mcpServers` and `servers` is refused**, so an empty map
   cannot hide the servers a client starts from the other.
 - **Launch arguments stay out of the log.** The line that announces a launch
