@@ -201,21 +201,22 @@ test('expandVars handles ${VAR}, ${VAR:-default}, ${env:VAR} and ${workspaceFold
 });
 
 test('expandVars never expands the signing key, and stays fast on a hostile string', () => {
-  const env = { CANON_SIGNING_KEY: 'the-private-key', A: '1' };
+  // named `vars`, not `env`: the strings below hold config syntax such as ${env:NAME} on purpose
+  const vars = { CANON_SIGNING_KEY: 'the-private-key', A: '1' };
   for (const text of ['${CANON_SIGNING_KEY}', '${env:CANON_SIGNING_KEY}', '${CANON_SIGNING_KEY:-x}', '--key=${canon_signing_key}']) {
-    const r = expandVars(text, { env: { ...env, canon_signing_key: 'the-private-key' } });
+    const r = expandVars(text, { env: { ...vars, canon_signing_key: 'the-private-key' } });
     assert.equal(r.value, text, text);
     assert.equal(r.missing.length, 1, text);
   }
   const s = readMcpConfig(config({ mcpServers: { s: { command: 'srv', args: ['${CANON_SIGNING_KEY}'], env: { CANON_SIGNING_KEY: 'literal', Canon_Signing_Key: '${A}', KEEP: '${A}' } } } })).servers[0];
-  const launch = resolveLaunch(s, { env });
+  const launch = resolveLaunch(s, { env: vars });
   assert.deepEqual(launch.env, { KEEP: '1' }, 'a config cannot set it for the server either');
   assert.deepEqual(launch.missing, ['CANON_SIGNING_KEY']);
   // a quarter of a million unclosed openers: one pass, not one pass per opener
   const t = Date.now();
-  assert.equal(expandVars('${A:-'.repeat(250_000), { env }).value.length, 5 * 250_000);
-  assert.equal(expandVars('${'.repeat(250_000) + '}', { env }).missing.length, 0);
-  assert.equal(expandVars('${A}'.repeat(100_000), { env }).value, '1'.repeat(100_000));
+  assert.equal(expandVars('${A:-'.repeat(250_000), { env: vars }).value.length, 5 * 250_000);
+  assert.equal(expandVars('${'.repeat(250_000) + '}', { env: vars }).missing.length, 0);
+  assert.equal(expandVars('${A}'.repeat(100_000), { env: vars }).value, '1'.repeat(100_000));
   assert.ok(Date.now() - t < 5000, `took ${Date.now() - t}ms`);
 });
 
