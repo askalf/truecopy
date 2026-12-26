@@ -52,7 +52,7 @@ jobs:
           # drift (which would open a spurious issue).
           if published=$(npm view @askalf/truecopy version 2>&1); then
             :
-          elif printf '%s' "$published" | grep -q 'E404'; then
+          elif grep -q 'E404' <<<"$published"; then
             published="(unpublished)"
           else
             echo "::error::npm view failed (not an E404 — registry issue, not drift): $published"
@@ -96,7 +96,7 @@ jobs:
             echo ""
             echo "1. Check the latest [Publish to npm run](https://github.com/${{ github.repository }}/actions/workflows/publish.yml) for the actual error"
             echo "2. If it's an auth/config failure: npmjs.com -> \`@askalf/truecopy\` -> Settings -> **Trusted Publisher** must be GitHub Actions org \`askalf\`, repo \`truecopy\`, workflow \`publish.yml\`"
-            echo "3. Backfill: \`gh workflow run publish.yml -R askalf/truecopy --ref master\` (idempotent — green no-op if already published)"
+            echo "3. Backfill: \`gh workflow run publish.yml -R askalf/truecopy --ref master\` (idempotent: if already published, it publishes nothing and verifies the package on the registry)"
             echo "4. Verify: \`gh workflow run npm-drift-watch.yml -R askalf/truecopy\` — this issue auto-closes when the next check passes"
             echo ""
             echo "### Workflow run"

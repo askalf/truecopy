@@ -12,8 +12,9 @@ name: Publish to npm
 #    publishes whatever version master's package.json holds (e.g. after fixing
 #    a trusted-publisher misconfig that stranded a release)
 #
-# Idempotent: if the version is already on the registry the run is a green
-# no-op, so re-dispatching is always safe.
+# Idempotent: if the version is already on the registry the run publishes
+# nothing and verifies the package that is there, so re-dispatching is always
+# safe, and a run whose verification never finished can be run again.
 
 on:
   workflow_dispatch:
@@ -53,7 +54,7 @@ jobs:
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
-      - name: Skip if this version is already on the registry
+      - name: Publish only a version the registry does not have
         id: gate
         run: |
           set -euo pipefail
@@ -62,9 +63,9 @@ jobs:
           # outage (→ fail, don't blindly proceed). A bare `npm view || else`
           # conflated the two.
           if out=$(npm view "@askalf/truecopy@${v}" version 2>&1); then
-            echo "@askalf/truecopy@${v} already published ($out); nothing to do."
+            echo "@askalf/truecopy@${v} already published ($out); nothing to publish, the package on the registry is verified below."
             echo "skip=true" >> "$GITHUB_OUTPUT"
-          elif printf '%s' "$out" | grep -q 'E404'; then
+          elif grep -q 'E404' <<<"$out"; then
             echo "Not on the registry yet; will publish."
             echo "skip=false" >> "$GITHUB_OUTPUT"
           else
@@ -87,26 +88,25 @@ jobs:
 
       # Installs the published version from the registry into an empty project,
       # runs it, and checks its registry signature and provenance attestation.
+      # Runs for a version that was already on the registry too: a re-dispatch
+      # after a failed run is how a release that went out gets verified.
       - name: Verify the published package
-        if: steps.gate.outputs.skip != 'true'
         env:
           CANON_NO_KEYCHAIN: '1'
         run: |
           set -euo pipefail
           v=$(node -p "require('./package.json').version")
-          # The registry can take minutes to list a version it has accepted.
-          # 0.11.0 showed up six minutes after `npm publish` returned, and the
-          # 120 seconds this used to wait failed a release that had gone out.
-          found=0
-          for i in $(seq 1 60); do
-            if npm view "@askalf/truecopy@${v}" version >/dev/null 2>&1; then found=1; break; fi
-            echo "waiting for @askalf/truecopy@${v} to appear on the registry (${i}/60)…"
+          # The registry can take minutes to list a version it has accepted:
+          # 0.11.0 showed up six minutes after `npm publish` returned.
+          deadline=$(( $(date +%s) + 600 ))
+          until npm view "@askalf/truecopy@${v}" version >/dev/null 2>&1; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::@askalf/truecopy@${v} not on the registry after 10 minutes"
+              exit 1
+            fi
+            echo "waiting for @askalf/truecopy@${v} to appear on the registry…"
             sleep 10
           done
-          if [ "$found" -eq 0 ] && ! npm view "@askalf/truecopy@${v}" version >/dev/null 2>&1; then
-            echo "::error::@askalf/truecopy@${v} not on the registry after 10 minutes"
-            exit 1
-          fi
           consumer="$RUNNER_TEMP/consumer"
           mkdir -p "$consumer"
           cp demo/poisoned-mcp.json "$consumer/"
