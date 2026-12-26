@@ -899,6 +899,22 @@ test('a manifest is not written over the lock, the config, or anything that is n
   // What truecopy can read as a manifest is still not this server's capture:
   // any JSON array is a tool list to the importer, and so is another server's file.
   const others = { 'pins/list.json': '["buy milk"]\n', 'pins/theirs.json': JSON.stringify({ name: 'somebody-else', tools: TOOLS }), 'pins/fs.json': JSON.stringify({ name: 'fs', tools: [] }) };
+  // nor is a file under the server's own name that no capture could have written
+  const shapes = {
+    workshop: { name: 'workshop', tools: ['hammer', 'saw'] },
+    nested: { name: 'nested', tools: [['hammer']] },
+    blank: { name: 'blank', tools: [], instructions: '' },
+    told: { name: 'told', tools: [], instructions: ['do this'] },
+    digest: { name: 'digest', tools: [], launchSha256: 'abc' },
+    extra: { name: 'extra', tools: [], command: 'node' },
+    untooled: { name: 'untooled' },
+  };
+  const cfg = JSON.parse(p.read('pins/client.json'));
+  for (const [name, shape] of Object.entries(shapes)) {
+    cfg.mcpServers[name] = cfg.mcpServers.fs;
+    others[`pins/${name}.json`] = JSON.stringify(shape);
+  }
+  fs.writeFileSync(path.join(p.dir, 'pins', 'client.json'), JSON.stringify(cfg));
   for (const [f, text] of Object.entries(others)) fs.writeFileSync(path.join(p.dir, f), text);
   const config = p.read('pins/client.json');
 
@@ -911,6 +927,10 @@ test('a manifest is not written over the lock, the config, or anything that is n
   assert.match(r.stdout, /theirs: pins\/theirs\.json is there and is not a capture of "theirs": add --mcp does not replace it/);
   assert.equal(p.read('pins/list.json'), others['pins/list.json']);
   assert.equal(p.read('pins/theirs.json'), others['pins/theirs.json']);
+  for (const name of Object.keys(shapes)) {
+    assert.match(r.stdout, new RegExp(`${name}: pins/${name}\\.json is there and is not a capture of "${name}": add --mcp does not replace it`));
+    assert.equal(p.read(`pins/${name}.json`), others[`pins/${name}.json`], name);
+  }
   // an earlier capture of the same server is what the command is there to replace
   assert.match(r.stdout, /pinned fs/);
   assert.equal(JSON.parse(p.read('pins/fs.json')).tools.length, TOOLS.length);
@@ -919,7 +939,7 @@ test('a manifest is not written over the lock, the config, or anything that is n
   const lock = JSON.parse(p.read('pins/lock.json'));
   assert.deepEqual(Object.keys(lock.skills), ['fs'], 'the lock is a lock, with the one pin that went through');
   assert.equal(p.run('verify', '--lock', 'pins/lock.json').status, 0);
-  assert.deepEqual(fs.readdirSync(path.join(p.dir, 'pins')).sort(), ['client.json', 'fs.json', 'list.json', 'lock.json', 'notes.json', 'theirs.json']);
+  assert.deepEqual(fs.readdirSync(path.join(p.dir, 'pins')).sort(), ['client.json', 'fs.json', 'list.json', 'lock.json', 'notes.json', 'theirs.json', ...Object.keys(shapes).map((n) => `${n}.json`)].sort());
 
   // the same when the lock is there already and the manifest would replace it the long way
   const again = p.run('add', '--mcp-config', 'pins/client.json', '--manifests', 'pins', '--lock', 'pins/lock.json');

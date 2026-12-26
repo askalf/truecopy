@@ -96,7 +96,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 - **The signing key is not handed to a server.** `add --mcp --sign` runs with
   `CANON_SIGNING_KEY` in its environment; the servers it starts do not inherit
   it, a config's `env` cannot set it, and `${CANON_SIGNING_KEY}` in a config is
-  an error.
+  an error. Nor does the program that stops a server on Windows: it is the
+  system's own `taskkill.exe`, not one found in the checkout.
 - **`--strict` holds for the whole session.** Under `truecopy-mcp --strict`, a
   problem that shows up after a clean tool list (changed instructions, a
   drifted tool on a later page) takes back the tools already served; they

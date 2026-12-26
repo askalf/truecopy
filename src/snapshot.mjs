@@ -11,6 +11,7 @@
 // fails the capture instead of being guessed at.
 import { spawn, spawnSync } from 'node:child_process';
 import readline from 'node:readline';
+import path from 'node:path';
 import { isSigningKeyName } from './sign.mjs';
 
 export const CAPTURE_PROTOCOL = '2025-06-18';
@@ -28,6 +29,23 @@ function serverEnv(extra) {
   const env = { ...process.env, ...(extra || {}) };
   for (const k of Object.keys(env)) if (isSigningKeyName(k)) delete env[k];
   return env;
+}
+
+/**
+ * How a process tree is stopped by force on Windows: the program and the
+ * options to run it with, for `pid`.
+ * The program is Windows' own taskkill, named by where Windows keeps it. A bare
+ * `taskkill` is looked up in the current directory first, and that directory is
+ * the checkout whose server is being vetted. It gets the environment a server
+ * gets, without the signing key and without anything the config's `env` adds.
+ */
+export function stopTreeCommand(pid, env = process.env) {
+  const key = Object.keys(env).find((k) => /^(systemroot|windir)$/i.test(k) && path.win32.isAbsolute(String(env[k])));
+  return {
+    file: path.win32.join(key ? String(env[key]) : 'C:\\Windows', 'System32', 'taskkill.exe'),
+    args: ['/pid', String(pid), '/T', '/F'],
+    options: { stdio: 'ignore', windowsHide: true, env: serverEnv() },
+  };
 }
 
 // Whether any process of the group `pgid` is still there (POSIX).
@@ -123,7 +141,7 @@ export function captureServer({ command, args = [], env, cwd, timeoutMs = DEFAUL
       force = setTimeout(() => {
         try {
           if (pgid !== undefined) signalGroup(pgid, 'SIGKILL');
-          else spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          else { const stop = stopTreeCommand(child.pid); spawnSync(stop.file, stop.args, stop.options); }
         } catch {}
       }, STOP_GRACE_MS);
       giveUp = setTimeout(settle, STOP_GRACE_MS * 2);   // never hang on a process that cannot be reaped

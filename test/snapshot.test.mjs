@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { captureServer, buildManifest } from '../src/snapshot.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { captureServer, buildManifest, stopTreeCommand } from '../src/snapshot.mjs';
 import { manifestSkill, skillHash, loadSkill } from '../src/index.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -107,6 +108,39 @@ test('captureServer stops the server behind a launcher that exits first', { skip
   const r = await captureServer({ command: process.execPath, args: [WRAPPER, ...stub({ tools: TOOLS, pidFile, stubborn: true }).slice(1)], timeoutMs: 15_000 });
   assert.equal(r.tools.length, 3);
   assert.equal(alive(Number(fs.readFileSync(pidFile, 'utf8'))), false, 'the server the wrapper started is gone when the capture resolves');
+});
+
+test('a server tree is stopped by Windows\' own taskkill, without the signing key', () => {
+  // A bare `taskkill` is looked up in the current directory first: the checkout.
+  const stop = stopTreeCommand(4242, { SystemRoot: 'D:\\WinNT', PATH: '.' });
+  assert.equal(stop.file, 'D:\\WinNT\\System32\\taskkill.exe');
+  assert.deepEqual(stop.args, ['/pid', '4242', '/T', '/F']);
+  assert.equal(stopTreeCommand(1, { windir: 'C:\\Windows' }).file, 'C:\\Windows\\System32\\taskkill.exe');
+  // a value that is no absolute path is not followed
+  for (const env of [{}, { SystemRoot: '.' }, { SystemRoot: 'Windows' }, { SystemRoot: '' }]) {
+    assert.equal(stopTreeCommand(1, env).file, 'C:\\Windows\\System32\\taskkill.exe');
+  }
+  process.env.CANON_SIGNING_KEY = 'not a key';
+  try {
+    const { env } = stopTreeCommand(1).options;
+    assert.equal(Object.keys(env).some((k) => /SIGNING_KEY/i.test(k)), false, 'the signing key is not handed on');
+    assert.equal(env.PATH ?? env.Path, process.env.PATH ?? process.env.Path);
+  } finally { delete process.env.CANON_SIGNING_KEY; }
+});
+
+test('a taskkill in the directory the capture runs in is not what stops the server', { skip: process.platform !== 'win32' }, () => {
+  // The capture runs from a directory that holds its own `taskkill.exe` (a copy
+  // of node, which exits at once when handed taskkill's arguments). Were that
+  // the program that ran, the stubborn server would still be alive.
+  const dir = fs.mkdtempSync(path.join(baseDir, 'planted-'));
+  fs.copyFileSync(process.execPath, path.join(dir, 'taskkill.exe'));
+  const pidFile = path.join(dir, 'server.pid');
+  const call = { command: process.execPath, args: stub({ tools: TOOLS, pidFile, stubborn: true }), timeoutMs: 15_000 };
+  const script = `import(${JSON.stringify(pathToFileURL(path.join(here, '..', 'src', 'snapshot.mjs')).href)}).then((m) => m.captureServer(${JSON.stringify(call)})).then((r) => console.log(r.tools.length))`;
+  const r = spawnSync(process.execPath, ['-e', script], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(r.stdout.trim(), '3', r.stderr);
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  assert.equal(alive(Number(fs.readFileSync(pidFile, 'utf8'))), false, 'the real taskkill ran');
 });
 
 test('captureServer refuses instructions that are not a string, as the gate does', async () => {

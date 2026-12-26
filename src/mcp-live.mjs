@@ -169,15 +169,22 @@ function sameFile(a, b) {
   try { return fileId(x) === fileId(y); } catch { return false; }
 }
 // Whether `raw` is what a capture of server `name` looks like on disk: the
-// object buildManifest writes, under that name, with nothing else in it. This
-// is narrower than what truecopy reads as a manifest on purpose: `["buy milk"]`
-// is a manifest to the importer, and it is somebody's list.
-const CAPTURE_KEYS = new Set(['name', 'launchSha256', 'instructions', 'tools']);
+// object buildManifest writes, under that name, with nothing in it a capture
+// cannot hold. This is narrower than what truecopy reads as a manifest on
+// purpose: `["buy milk"]` is a manifest to the importer, and so is
+// `{"name":"workshop","tools":["hammer","saw"]}`, and both are somebody's list.
+const isObject = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+const CAPTURE_FIELDS = {
+  name: (v, name) => v === name,
+  tools: (v) => Array.isArray(v) && v.every(isObject),          // captureServer refuses any other tool
+  instructions: (v) => typeof v === 'string' && v !== '',       // left out when the server sends none
+  launchSha256: (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v),
+};
 function isCaptureOf(raw, name) {
   let j;
   try { j = JSON.parse(raw); } catch { return false; }
-  return !!j && typeof j === 'object' && !Array.isArray(j) && j.name === name && Array.isArray(j.tools)
-    && Object.keys(j).every((k) => CAPTURE_KEYS.has(k));
+  return isObject(j) && typeof name === 'string' && 'name' in j && 'tools' in j
+    && Object.keys(j).every((k) => Object.hasOwn(CAPTURE_FIELDS, k) && CAPTURE_FIELDS[k](j[k], name));
 }
 // Why a manifest must not be written at `file`, or null. Two things besides
 // another pin's source (pinConflict) are not a manifest's to replace:
