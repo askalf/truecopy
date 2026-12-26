@@ -23,8 +23,9 @@ const POSIX = process.platform !== 'win32';
 
 // What a capture says when it is asked to start a server with the signing key
 // in this process's environment (sign.mjs has the reason): capture without the
-// key, and sign the written manifest in a run that starts nothing.
-export const KEY_WITHIN_REACH = `${KEY_WITHIN_REACH_WHY}: run this without the key, then sign in a run that starts no server (truecopy add <manifest> --sign)`;
+// key, and sign the reviewed manifest somewhere no server has run. A later
+// step of the same job is not that place: the server had the runner's disk.
+export const KEY_WITHIN_REACH = `${KEY_WITHIN_REACH_WHY}: run this without the key, and sign each reviewed manifest in a separate job that starts no server (truecopy add <manifest> --sign)`;
 
 // The environment a server starts in: this process's, plus the config's `env`,
 // minus the signing key, whoever put it there. captureServer does not start a

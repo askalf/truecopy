@@ -101,9 +101,10 @@ adheres to [Semantic Versioning](https://semver.org/).
   that started it, so with `CANON_SIGNING_KEY` set, `scan --mcp`, `add --mcp`,
   `verify --mcp` and `snapshot` stop before starting anything, and the runtime
   gate (`truecopy-mcp`) exits 2 without starting its server: start the MCP
-  client without the key. Capture without the key, then sign the written
-  manifests in a run that starts no server
-  (`truecopy add .truecopy/mcp/*.json --sign`). A config's `env` cannot set the
+  client without the key. Capture without the key and put the manifests
+  through review; sign each reviewed one by name in a job of its own, on a
+  fresh runner that starts no server
+  (`truecopy add .truecopy/mcp/<name>.json --sign`). A config's `env` cannot set the
   variable, `${CANON_SIGNING_KEY}` in a config is an error, and the program
   that stops a server on Windows is the system's own `taskkill.exe`, not one
   found in the checkout.

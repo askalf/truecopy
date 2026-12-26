@@ -5,7 +5,6 @@ An MCP client reads a config file, launches the servers it names, and puts what 
 ```bash
 truecopy scan --mcp            # start each server in .mcp.json and poison-scan what it serves
 truecopy add --mcp             # capture each one into .truecopy/mcp/<name>.json and pin it
-truecopy add .truecopy/mcp/*.json --sign   # sign the pins, in a run that starts no server
 truecopy mcp install           # route each pinned server through truecopy-mcp
 truecopy verify --mcp          # later, and in CI: hold each live server to its pin
 ```
@@ -54,16 +53,21 @@ A snapshot has no config entry behind it, so it pins no launch. The gate enforce
 
 `${VAR}`, `${VAR:-default}` and `${env:VAR}` are expanded from the environment truecopy runs in, and `${workspaceFolder}` is the directory it runs in. A variable the config needs and the environment lacks is an error for that server, and the server is not started. That includes `${input:...}`, which VS Code asks the person for: truecopy has nobody to ask.
 
-The signing key and a server never share a run. A server is somebody else's code running as the same user, and a process can read the environment of the one that started it, so leaving `CANON_SIGNING_KEY` out of what the server is handed would not keep it from the key. While the variable is set, `scan --mcp`, `add --mcp`, `verify --mcp` and `snapshot` stop with exit 2 before a config is read, and the gate (`truecopy-mcp`) exits 2 without starting its server. In CI, capture in a step that has no key and sign the manifests it wrote in a step that starts nothing:
+The signing key and a server never share a run. A server is somebody else's code running as the same user, and a process can read the environment of the one that started it, so leaving `CANON_SIGNING_KEY` out of what the server is handed would not keep it from the key. While the variable is set, `scan --mcp`, `add --mcp`, `verify --mcp` and `snapshot` stop with exit 2 before a config is read, and the gate (`truecopy-mcp`) exits 2 without starting its server. A config's `env` cannot set the variable, and `${CANON_SIGNING_KEY}` in a config is an error.
+
+Nor do they share a runner. A server that ran in a job had that job's disk: it can have changed the tools a later step runs, or left a manifest of its own in `.truecopy/mcp/`. A signing step after a capture step, in one job, would sign with the key on that disk. So signing is a job of its own:
+
+1. Capture where there is no key: `truecopy add --mcp` on a workstation, or in a job without the secret. Commit `truecopy.lock` and the manifests through review like any other change. The manifest is what a reviewer reads.
+2. Sign from the reviewed revision, on a fresh runner where no server has run, naming each manifest that was reviewed:
 
 ```yaml
-- run: npx -y @askalf/truecopy add --mcp
-- run: npx -y @askalf/truecopy add .truecopy/mcp/*.json --sign
+# a job of its own: fresh runner, checkout of the reviewed revision, nothing started
+- run: npx -y @askalf/truecopy add .truecopy/mcp/filesystem.json --sign
   env:
     CANON_SIGNING_KEY: ${{ secrets.CANON_SIGNING_KEY }}
 ```
 
-The second step pins the same bytes under the same name, now signed, and the launch pinned by the capture stays with them. Where the shell does not expand `*` (cmd, PowerShell), name each manifest. A config's `env` cannot set the variable, and `${CANON_SIGNING_KEY}` in a config is an error. On a workstation `add --mcp --sign` signs with the machine's own key. A server you run there can reach what your account can, with or without truecopy, which is one more reason to keep the key that publishes pins in CI.
+`add <manifest> --sign` scans the file and pins what it holds at that revision, under the name the manifest gives. It does not compare the file with what a capture served: the review is what stands between the two. Name the files; a wildcard signs whatever is in the directory. On a workstation `add --mcp --sign` signs with the machine's own key. A server you run there can reach what your account can, with or without truecopy, which is one more reason to keep the key that publishes pins in CI.
 
 A remote server (`url`, or `type` `http` or `sse`) is skipped: truecopy opens no network connection of its own, and `truecopy-mcp` gates stdio servers. To gate one, launch it through a stdio bridge such as `mcp-remote`; it is then a stdio server like any other.
 

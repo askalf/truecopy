@@ -22,7 +22,7 @@ truecopy guard -- npm start              # verify the lock, then launch only if 
 truecopy add --claude --claude-plugins --sign   # pin every Claude Code skill — project, user, and marketplace-plugin scope
 truecopy hook install                    # …and wire the invocation-time gate into .claude/settings.json
 truecopy add --mcp                       # start every stdio server in .mcp.json, capture its tools and instructions, pin them
-truecopy add .truecopy/mcp/*.json --sign # sign those pins in a run that starts no server (with CANON_SIGNING_KEY set, nothing is started)
+truecopy add .truecopy/mcp/filesystem.json --sign   # sign a reviewed pin by name, in a job that starts no server (with CANON_SIGNING_KEY set, nothing is started)
 truecopy mcp install                     # route each pinned server through truecopy-mcp (mcp uninstall undoes it, mcp status shows where things stand)
 truecopy mcp status --strict --trust-gate /opt/truecopy/src/mcp-cli.mjs   # count a gate reached by an absolute path you vouch for
 truecopy verify --mcp                    # hold each live server to its pin: a changed, added or removed tool is drift, and so is a changed launch

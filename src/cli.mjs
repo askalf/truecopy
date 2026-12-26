@@ -382,6 +382,10 @@ async function runSnapshot() {
     return 2;
   }
   const fail = (msg) => { process.stderr.write(`truecopy: ${msg}\n`); return 1; };
+  // The key first and the flags with it, so both answer with exit 2 whatever
+  // the command is rated.
+  let timeoutMs;
+  try { refuseKeyWithinReach(); timeoutMs = captureTimeoutMs(); } catch (e) { if (e instanceof UsageError) return usageError(e); throw e; }
   // The one place a launch rated dangerous can still be started, with --force:
   // here the command was typed by the person running it, not read from a config.
   const pre = scanLaunch(name, post[0], post.slice(1));
@@ -389,8 +393,6 @@ async function runSnapshot() {
     pre.findings.forEach((f) => process.stderr.write(`${f.tool}: ${f.flags.join('; ')}\n`));
     return fail('the launch command is rated dangerous, so the server was not started (use --force to override)');
   }
-  let timeoutMs;
-  try { refuseKeyWithinReach(); timeoutMs = captureTimeoutMs(); } catch (e) { if (e instanceof UsageError) return usageError(e); throw e; }
   let capture;
   try { capture = await captureServer({ command: post[0], args: post.slice(1), timeoutMs, clientVersion: PKG_VERSION || '0.0.0' }); }
   catch (e) { return fail(e.message); }

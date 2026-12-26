@@ -49,8 +49,8 @@ Commit `truecopy.lock` next to your code, the way you commit `package-lock.json`
 # Claude Code: pin every skill, then check each one at the moment it is invoked
 truecopy add --claude --claude-plugins --sign && truecopy hook install
 
-# MCP servers: capture and pin every server in .mcp.json, sign the pins, then route each one through the gate
-truecopy add --mcp && truecopy add .truecopy/mcp/*.json --sign && truecopy mcp install
+# MCP servers: capture and pin every server in .mcp.json, then route each one through the gate
+truecopy add --mcp && truecopy mcp install
 
 # any process: refuse to launch while a pin is bad
 truecopy guard -- npm start
