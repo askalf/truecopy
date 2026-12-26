@@ -74,10 +74,13 @@ export const newerThan = (a, b) => { const x = versionParts(a), y = versionParts
  * the client hands to the gate as much as to the server behind it.
  */
 export function gateConcern(gate, env = {}) {
+  // First, because it is the one that changes which commands run at all. The
+  // argument is named by its place and the character, never quoted: it may
+  // hold a credential.
+  if (gate.cmdSyntax) return `the gate runs behind cmd, which reads the ${gate.cmdSyntax.char} in argument ${gate.cmdSyntax.at} as syntax of its own, so what runs is not the line the config lists`;
   if (gate.version && !newerThan(gate.version, LAST_RELEASE_WITHOUT_INSTRUCTIONS_GATE)) {
     return `the gate is pinned to truecopy ${gate.version}, which passes a server's instructions through unread (releases after ${LAST_RELEASE_WITHOUT_INSTRUCTIONS_GATE} check them)`;
   }
-  if (gate.cmdSyntax !== undefined) return `the gate runs behind cmd, which reads ${JSON.stringify(gate.cmdSyntax)} as syntax of its own, so what runs is not the line the config lists`;
   const redirect = Object.keys(env && typeof env === 'object' ? env : {}).find(redirectsGate);
   if (redirect) return `the entry's env sets ${redirect}, which decides what runs as the gate`;
   return null;
@@ -181,14 +184,30 @@ export function unwrapLaunch(command, args = [], { platform = process.platform }
   if (!gate) return asIs;
   // Behind `cmd /c` the whole line is read by cmd before anything runs: `&`
   // ends the gate's command and starts another, `%NAME%` is filled in from the
-  // environment. The first such token is kept for gateConcern; the launch is
-  // still a gate `mcp install` and `mcp uninstall` know how to handle.
-  const cmdSyntax = programs.length && programs[0] === tokens[0] && at >= 2 && /^\/c$/i.test(tokens[1] ?? '')
-    ? tokens.slice(2).find((t) => CMD_SYNTAX.test(t)) : undefined;
-  return { wrapped: true, command: tokens[sep + 1], args: tokens.slice(sep + 2), gate: { ...gate, version, programs, ...(cmdSyntax === undefined ? {} : { cmdSyntax }) } };
+  // environment. Where the first such character is (which argument of the
+  // entry, counted from 1) is kept for gateConcern; the launch is still a gate
+  // `mcp install` and `mcp uninstall` know how to handle.
+  let cmdSyntax = null;
+  if (programs.length && programs[0] === tokens[0] && at >= 2 && /^\/c$/i.test(tokens[1] ?? '')) {
+    const i = tokens.findIndex((t, n) => n >= 2 && CMD_SYNTAX.test(t));
+    if (i >= 0) { const ch = CMD_SYNTAX.exec(tokens[i])[0]; cmdSyntax = { at: i, char: ch === '\r' || ch === '\n' ? 'line break' : ch }; }
+  }
+  return { wrapped: true, command: tokens[sep + 1], args: tokens.slice(sep + 2), gate: { ...gate, version, programs, ...(cmdSyntax ? { cmdSyntax } : {}) } };
 }
 // Characters cmd acts on outside (and `%` also inside) quotes.
 const CMD_SYNTAX = /[%^&|<>"\r\n]/;
+
+// The fields of a stdio entry that are known, and known to leave the way the
+// process is started alone. Anything else is a field some client may read as
+// part of the launch: VS Code loads `envFile` into the environment, which can
+// carry the NODE_OPTIONS that `env` is checked for.
+const LAUNCH_FIELDS = ['type', 'command', 'args', 'env', 'cwd'];
+const INERT_FIELDS = ['disabled', 'description', 'timeout', 'autoApprove', 'alwaysAllow', 'disabledTools', 'transportType'];
+/** A field of a config entry that may change how its process is started, or null. */
+export function unknownLaunchField(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return Object.keys(raw).find((k) => !LAUNCH_FIELDS.includes(k) && !INERT_FIELDS.includes(k)) ?? null;
+}
 
 /**
  * Whether `prefix` is a way to run the gate that unwrapLaunch will recognise

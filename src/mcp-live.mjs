@@ -10,7 +10,7 @@ import { readLock, updateLock, resolveLock, DEFAULT_LOCK, LEGACY_LOCK } from './
 import { isSigningKeyName, SIGNING_KEY_ENV } from './sign.mjs';
 import { captureServer, buildManifest } from './snapshot.mjs';
 import {
-  readMcpConfig, writeMcpConfig, writeFileAtomic, resolveLaunch, expandVars, unwrapLaunch, wrapLaunch, isGatePrefix, gatePrefix, gateConcern, newerThan, isAbsolutePath, launchesViaCmd, launchSha256,
+  readMcpConfig, writeMcpConfig, writeFileAtomic, resolveLaunch, expandVars, unwrapLaunch, wrapLaunch, isGatePrefix, gatePrefix, gateConcern, unknownLaunchField, newerThan, isAbsolutePath, launchesViaCmd, launchSha256,
   manifestFileName, DEFAULT_MCP_CONFIG, DEFAULT_MANIFEST_DIR,
 } from './mcp-config.mjs';
 import { partsOf, diffParts, verify, pinSkill } from './index.mjs';
@@ -42,6 +42,9 @@ export async function captureConfigServer(server, { source, timeoutMs, clientVer
   const { name } = server;
   if (server.kind === 'remote') return { name, status: 'skipped', reason: REMOTE };
   if (server.kind !== 'stdio') return { name, status: 'error', error: `not a server entry: ${server.reason}` };
+  // The client loads that file into the server's environment and truecopy does
+  // not: what it started would not be the launch the client runs.
+  if (server.raw && server.raw.envFile !== undefined) return { name, status: 'error', error: 'the entry names an envFile, which truecopy does not load: put the variables in env, or capture the server by hand (truecopy snapshot)' };
 
   // The launch is judged twice: as the config spells it, and as it will actually
   // run. `${A:-curl} ... ${P:-|} ${S:-sh}` reads as nothing in particular until
@@ -232,18 +235,20 @@ export function pinManifest(file, manifest, { lockPath = resolveLock(), sign = f
   updateLock(lockPath, (lock, ctx) => {
     const entry = lock.skills[name];
     const mine = !!entry && entry.source === staged && entry.hash === first.hash;
-    // Nobody's any more once this server's pin is elsewhere and no other entry
-    // leads to it. Asked of the lock as it is now, with the guard held, so no
-    // other command can pin the file between the question and the removal.
-    const drop = () => { if (!manifestClash(lock, staged, name)) { try { fs.unlinkSync(staged); } catch { /* already gone */ } } };
-    // Pinned again by another run since: what is in the lock stands.
-    if (!mine) { if (!entry || entry.source !== staged) drop(); return ctx.skip(); }
+    // Pinned again since, by whatever command and under whatever spelling of
+    // the path: what is in the lock stands, and the file is no longer this
+    // run's to remove.
+    if (!mine) return ctx.skip();
     // The file was taken by another pin since: this pin stays where it is.
     if (pinConflict(lock, file, name)) return ctx.skip();
     refuseSymlinks(file);
     writeFileAtomic(file, body);
     entry.source = source = file;
-    ctx.after(drop);            // once the lock that says so is written, not before
+    // Once the lock that says so is written, not before, and only when no
+    // entry at all leads to the file: this server's own has just moved off it,
+    // so none is left out of the question. The guard is still held, so no
+    // other command can pin the file between the question and the removal.
+    ctx.after(() => { if (!manifestClash(lock, staged)) { try { fs.unlinkSync(staged); } catch { /* already gone */ } } });
   });
   return { ...first, source };
 }
@@ -468,6 +473,9 @@ function gateOpens(server, lockFlag, where) {
 function gateMismatch(server, lockPath, where, { trusted = [], platform = process.platform } = {}) {
   const { gate } = server;
   if (gate.name !== server.name) return gate.name === null ? 'the gate is given no --name' : `the gate enforces the pin of "${gate.name}"`;
+  const field = unknownLaunchField(server.raw);
+  if (field === 'envFile') return 'the entry names an envFile: the client loads it into the gate\'s environment, and truecopy does not read it';
+  if (field !== null) return `the entry sets ${JSON.stringify(field)}, a field truecopy does not know: a client may read it as part of how the gate is started`;
   const concern = gateConcern(gate, server.raw && server.raw.env);
   if (concern) return concern;
   const opens = gateOpens(server, gate.lock, where);
@@ -481,7 +489,9 @@ function gateMismatch(server, lockPath, where, { trusted = [], platform = proces
   const w = followPlainly(opens.dir, opens.written);
   if (w.link) return `${lockIs} ${THROUGH_LINK}`;
   if (w.loose) return `${lockIs} cannot be placed: ${w.loose}`;
-  try { if (w.missing) throw new Error('not there'); got = fileId(w.at); }
+  // The path as written is opened too: that is what the gate does with it, and
+  // `truecopy.lock/` is not something it can open.
+  try { if (w.missing) throw new Error('not there'); got = fileId(w.at); if (fileId(opens.file) !== got) throw new Error('not the same file'); }
   catch { return gate.lock ? `the gate's --lock (${gate.lock}) is not a file it can open from the directory it starts in` : 'the gate finds no lock in the directory it starts in'; }
   if (got !== want) return `the gate reads another lock: ${gate.lock || path.relative(base, physical(opens.file)).split(path.sep).join('/')}`;
   return null;
@@ -616,10 +626,21 @@ export function gateConfig({ lockPath = resolveLock(), configPath = DEFAULT_MCP_
       prefix: prefix || gatePrefix(release, { viaCmd: platform === 'win32' || launchesViaCmd(s.command, s.args) }),
     });
     const same = s.raw.command === next.command && JSON.stringify(s.raw.args || []) === JSON.stringify(next.args);
+    const written = unwrapLaunch(next.command, next.args, { platform });
+    // Decided before anything is changed. Behind `cmd /c` an argument that was
+    // plain data to the server becomes syntax to cmd: an `&` in it would start
+    // a second command, outside the gate, that no capture ever ran.
+    if (!same && written.wrapped && written.gate.cmdSyntax) {
+      const { at, char } = written.gate.cmdSyntax;
+      // Named by its place in the entry as it stands, never quoted: it may hold a credential.
+      const own = at - [next.command, ...next.args].indexOf('--') - 1;
+      const where = own > 0 ? `argument ${own} of the server` : own === 0 ? 'the server\'s command' : 'the server\'s name or the lock path';
+      results.push({ name, action: 'skipped', reason: `the gate would run behind cmd, which would read the ${char} in ${where} as syntax of its own. Use --command with a gate that needs no cmd, such as node with the absolute path of mcp-cli.mjs` });
+      continue;
+    }
     if (!same) { s.raw.command = next.command; s.raw.args = next.args; changed = true; }
     // The gate as it now stands in the config, held to everything status holds
     // it to, against the lock this run was pointed at.
-    const written = unwrapLaunch(next.command, next.args, { platform });
     const note = written.wrapped
       ? gateMismatch({ ...s, gate: written.gate }, lockFlag !== null ? lockFlag : lockPath, { cwd, env }, { platform })
       : 'this way of running the gate is not one mcp status recognises on this platform';

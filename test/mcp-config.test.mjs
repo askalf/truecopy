@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  readMcpConfig, writeMcpConfig, unwrapLaunch, wrapLaunch, gatePrefix, isGatePrefix, gateConcern, launchesViaCmd, expandVars, resolveLaunch, manifestFileName,
+  readMcpConfig, writeMcpConfig, unwrapLaunch, wrapLaunch, gatePrefix, isGatePrefix, gateConcern, unknownLaunchField, launchesViaCmd, expandVars, resolveLaunch, manifestFileName,
   launchSha256, splitCommand,
 } from '../src/mcp-config.mjs';
 
@@ -401,22 +401,42 @@ test('behind cmd, a token cmd reads as its own syntax is a concern', () => {
   assert.equal(plain.wrapped, true);
   assert.equal(gateConcern(plain.gate), null);
   assert.ok(!('cmdSyntax' in plain.gate));
-  for (const [what, ...rest] of [
+  // [the character, which argument of the entry it is in, ...the rest of the launch]
+  for (const [char, at, ...rest] of [
     // `&` ends the gate's command: the server after it runs with nothing in front
-    ['&', '--name=fs', '--', 'true', '&', 'node', 'server.js'],
-    ['--name=fs&x', '--name=fs&x', '--', 'node', 'server.js'],
+    ['&', 10, '--name=fs', '--', 'true', '&', 'node', 'server.js'],
+    ['&', 7, '--name=fs&x', '--', 'node', 'server.js'],
     // filled in from the environment, which the entry's env sets
-    ['--lock=%TC%\\..\\truecopy.lock', '--name=fs', '--lock=%TC%\\..\\truecopy.lock', '--', 'node', 'server.js'],
-    ['--name=%X%', '--name=%X%', '--', 'node', 'server.js'],
-    ['a|b', '--name=fs', '--', 'node', 'a|b'],
-    ['>out', '--name=fs', '--', 'node', 'server.js', '>out'],
-    ['^', '--name=fs', '--', 'node', '^'],
+    ['%', 8, '--name=fs', '--lock=%TC%\\..\\truecopy.lock', '--', 'node', 'server.js'],
+    ['%', 7, '--name=%X%', '--', 'node', 'server.js'],
+    ['|', 10, '--name=fs', '--', 'node', 'a|b'],
+    ['>', 11, '--name=fs', '--', 'node', 'server.js', '>out'],
+    ['^', 10, '--name=fs', '--', 'node', '^'],
+    ['line break', 10, '--name=fs', '--', 'node', 'a\nb'],
   ]) {
     const r = read(...rest);
     assert.equal(r.wrapped, true, 'still a gate install and uninstall recognise');
-    assert.equal(gateConcern(r.gate), `the gate runs behind cmd, which reads ${JSON.stringify(what)} as syntax of its own, so what runs is not the line the config lists`);
+    assert.deepEqual(r.gate.cmdSyntax, { at, char });
+    assert.equal(['cmd', ...lead, ...rest][at].includes(char === 'line break' ? '\n' : char), true, 'the argument it points at');
+    assert.equal(gateConcern(r.gate), `the gate runs behind cmd, which reads the ${char} in argument ${at} as syntax of its own, so what runs is not the line the config lists`);
   }
+  // the argument itself is never quoted: it can hold a credential
+  const secret = read('--name=db', '--', 'npx', 'bridge', 'postgres://app:s3cr%40t@db.internal/app');
+  assert.doesNotMatch(gateConcern(secret.gate), /s3cr|postgres|internal/);
+  assert.match(gateConcern(secret.gate), /reads the % in argument 11 as syntax/);
+  // it comes before a concern about the release: it changes which commands run at all
+  const old = unwrapLaunch('cmd', ['/c', 'npx', '-y', '-p', '@askalf/truecopy@0.10.6', 'truecopy-mcp', '--name=fs', '--', 'node', 'a&b'], { platform: 'win32' });
+  assert.match(gateConcern(old.gate), /^the gate runs behind cmd/);
   // without cmd in front nothing reads the line but the program itself
   const direct = unwrapLaunch('truecopy-mcp', ['--name=fs', '--', 'node', 'a&b'], { platform: 'win32' });
   assert.equal(gateConcern(direct.gate), null);
+});
+
+test('a field of an entry that may change how it is started is named', () => {
+  assert.equal(unknownLaunchField({ type: 'stdio', command: 'x', args: [], env: {}, cwd: '.' }), null);
+  assert.equal(unknownLaunchField({ command: 'x', disabled: false, autoApprove: [], alwaysAllow: [], timeout: 60, description: 'd' }), null);
+  assert.equal(unknownLaunchField({ command: 'x', envFile: '.env' }), 'envFile');
+  assert.equal(unknownLaunchField({ command: 'x', dev: { debug: { type: 'node' } } }), 'dev');
+  assert.equal(unknownLaunchField({ command: 'x', Env: {} }), 'Env', 'by exact name');
+  assert.equal(unknownLaunchField(null), null);
 });

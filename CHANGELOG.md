@@ -38,9 +38,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   `mcp status --trust-gate <path>` and written the way the filesystem spells
   it, that the file the gate opens from the directory the server starts in is
   the lock being checked, that neither that directory nor that lock passes a
-  link or names a variable, and that behind `cmd /c` no token is one cmd reads
-  as its own syntax; a server with a `cwd` of its own gets the `--lock` it
-  needs.
+  link or names a variable, that the entry has no field (such as `envFile`)
+  that may change how the gate is started, and that behind `cmd /c` no token
+  is one cmd reads as its own syntax; a server with a `cwd` of its own gets
+  the `--lock` it needs. `mcp install` does not put a launch behind `cmd /c`
+  when cmd would read one of its arguments as syntax.
 - **`truecopy snapshot --name <n> -- <server cmd>`** captures one server from
   its command line, to stdout or `--out <file>`.
 - **The library exports the same pieces**: `captureServer`, `buildManifest`,
