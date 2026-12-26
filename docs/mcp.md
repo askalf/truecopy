@@ -99,7 +99,7 @@ becomes
 ```json
 "filesystem": {
   "command": "npx",
-  "args": ["-y", "-p", "@askalf/truecopy@0.10.6", "truecopy-mcp", "--name=filesystem", "--",
+  "args": ["-y", "-p", "@askalf/truecopy@0.11.0", "truecopy-mcp", "--name=filesystem", "--",
            "npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
 }
 ```

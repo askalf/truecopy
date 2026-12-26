@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-26
+
+truecopy now takes an MCP server from the client config to an enforced pin:
+`add --mcp` captures and pins what each server serves, `mcp install` puts the
+gate in front of it, and `verify --mcp` holds the running server to the pin.
+The guide is [docs/mcp.md](docs/mcp.md).
+
+**Upgrading a setup that already runs `truecopy-mcp`:**
+- A server's `instructions` are now held to the pin. A pin made by an earlier
+  release has none recorded, so instructions are removed until the server is
+  pinned again, and behind `--strict` its tools are blocked with them. Pin
+  again before upgrading a strict gate.
+- The gate exits 2 without starting its server while `CANON_SIGNING_KEY` is in
+  its environment. Start the MCP client without the key.
+
 ### Added
 - **`--mcp`: pin the servers in your MCP config without writing a manifest.**
   `truecopy add --mcp` reads `.mcp.json` (or the file `--mcp-config` names:
@@ -55,9 +70,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   served only when they match the pin; changed, unpinned or poisoned
   instructions are removed from the reply (the session still starts), and under
   `--strict` every tool of that server is blocked. A pin records them as an
-  `(instructions)` part, hashed apart from the way tools are hashed. **A server pinned by an earlier release has no such
-  part, so if it sends instructions the gate removes them until it is pinned
-  again.** Its tools are still served by the default gate; behind a `--strict`
+  `(instructions)` part, hashed apart from the way tools are hashed. **A server
+  pinned by an earlier release has no such part, so if it sends instructions
+  the gate removes them until it is pinned again.** Its tools are still served by the default gate; behind a `--strict`
   gate they are blocked along with the instructions, so pin again (`truecopy
   add --mcp`, or `truecopy add <manifest>` with the instructions in it) before
   upgrading a strict gate. A server that sends no instructions is unaffected.
@@ -104,8 +119,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   client without the key. Capture without the key and put the manifests
   through review; sign each reviewed one by name in a job of its own, on a
   fresh runner that starts no server
-  (`truecopy add .truecopy/mcp/<name>.json --sign`). A config's `env` cannot set the
-  variable, `${CANON_SIGNING_KEY}` in a config is an error, and the program
+  (`truecopy add .truecopy/mcp/<name>.json --sign`). A config's `env` cannot
+  set the variable, `${CANON_SIGNING_KEY}` in a config is an error, and the program
   that stops a server on Windows is the system's own `taskkill.exe`, not one
   found in the checkout.
 - **`--strict` holds for the whole session.** Under `truecopy-mcp --strict`, a
@@ -116,8 +131,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   the manifest's path, a file another pin names as its source (however that
   source is spelled), a pinned skill's directory, the lock, the MCP config and
   any existing file that is not an earlier capture of the same server, and
-  creates its temporary
-  files exclusively. A manifest is written only inside a lock update, so a pin
+  creates its temporary files exclusively. A manifest is written only inside a lock update, so a pin
   that fails leaves the previous manifest untouched and no other command can
   pin bytes that were only provisional. Bytes a pin points at are never
   replaced: a changed manifest is written next to the old one first, so a run
