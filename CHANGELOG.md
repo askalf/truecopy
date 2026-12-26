@@ -37,9 +37,10 @@ adheres to [Semantic Versioning](https://semver.org/).
   gate, that every absolute path on the way to the gate is one named with
   `mcp status --trust-gate <path>` and written the way the filesystem spells
   it, that the file the gate opens from the directory the server starts in is
-  the lock being checked, and that neither that directory nor that lock is
-  reached through a link; a server with a `cwd` of its own gets the `--lock`
-  it needs.
+  the lock being checked, that neither that directory nor that lock passes a
+  link or names a variable, and that behind `cmd /c` no token is one cmd reads
+  as its own syntax; a server with a `cwd` of its own gets the `--lock` it
+  needs.
 - **`truecopy snapshot --name <n> -- <server cmd>`** captures one server from
   its command line, to stdout or `--out <file>`.
 - **The library exports the same pieces**: `captureServer`, `buildManifest`,

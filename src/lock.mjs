@@ -215,10 +215,18 @@ export function updateLock(p = DEFAULT_LOCK, mutate, opts = {}) {
     // the lock object (a file it put in place for the entry it adds). If the
     // update then fails, in `mutate` or in the write, each is run, last first,
     // while the guard is still held: nobody else can have committed to it yet.
-    const undo = [];
+    // `ctx.after(fn)` is the other half: something to do once the lock that
+    // `mutate` produced is on disk, still under the guard (removing a file the
+    // old lock pointed at and the new one does not). It does not run when the
+    // update is skipped or fails.
+    const undo = [], after = [];
+    const hook = (list) => (fn) => { if (typeof fn === 'function') list.push(fn); };
     try {
-      const result = mutate(lock, { skip: () => { write = false; }, undo: (fn) => { if (typeof fn === 'function') undo.push(fn); } });
-      if (write) writeLock(lock, p);
+      const result = mutate(lock, { skip: () => { write = false; }, undo: hook(undo), after: hook(after) });
+      if (write) {
+        writeLock(lock, p);
+        for (const fn of after) { try { fn(); } catch { /* the lock is written: tidying up is best effort */ } }
+      }
       return result;
     } catch (e) {
       for (const fn of undo.reverse()) { try { fn(); } catch { /* best effort: the original failure is the one to report */ } }

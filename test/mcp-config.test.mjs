@@ -350,10 +350,12 @@ test('a gate is recognised at any release, and vouched for only where it checks 
 
 test('an env block that decides what runs as the gate is a concern', () => {
   const gate = unwrapLaunch('truecopy-mcp', ['--name=fs', '--', 'srv']).gate;
-  assert.equal(gateConcern(gate, { API_TOKEN: '${TOKEN}', HOME: '/home/me' }), null);
+  assert.equal(gateConcern(gate, { API_TOKEN: '${TOKEN}', LOG_LEVEL: 'debug' }), null);
   assert.equal(gateConcern(gate), null);
   assert.equal(gateConcern(gate, null), null);
-  for (const name of ['PATH', 'Path', 'NODE_OPTIONS', 'NODE_PATH', 'npm_config_registry', 'NPM_CONFIG_USERCONFIG', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES']) {
+  // HOME and its kin are where npm reads a registry from when nothing names one outright
+  for (const name of ['PATH', 'Path', 'NODE_OPTIONS', 'NODE_PATH', 'npm_config_registry', 'NPM_CONFIG_USERCONFIG', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES',
+    'HOME', 'USERPROFILE', 'AppData', 'XDG_CONFIG_HOME', 'NODE_EXTRA_CA_CERTS']) {
     assert.equal(gateConcern(gate, { TOKEN: 'x', [name]: 'anything' }), `the entry's env sets ${name}, which decides what runs as the gate`, name);
   }
 });
@@ -390,4 +392,31 @@ test('a config is replaced at the file it was read from, however the path is spe
 
   // a config object that was not read from disk is not written anywhere
   assert.throws(() => writeMcpConfig({ file: path.join(dir, 'config.json'), raw: '{}', json: {} }), /was not read through readMcpConfig/);
+});
+
+test('behind cmd, a token cmd reads as its own syntax is a concern', () => {
+  const lead = ['/c', 'npx', '-y', '-p', '@askalf/truecopy@1.0.0', 'truecopy-mcp'];
+  const read = (...rest) => unwrapLaunch('cmd', [...lead, ...rest], { platform: 'win32' });
+  const plain = read('--name=fs', '--lock=ci\\truecopy.lock', '--', 'node', 'C:\\Program Files (x86)\\srv\\server.js');
+  assert.equal(plain.wrapped, true);
+  assert.equal(gateConcern(plain.gate), null);
+  assert.ok(!('cmdSyntax' in plain.gate));
+  for (const [what, ...rest] of [
+    // `&` ends the gate's command: the server after it runs with nothing in front
+    ['&', '--name=fs', '--', 'true', '&', 'node', 'server.js'],
+    ['--name=fs&x', '--name=fs&x', '--', 'node', 'server.js'],
+    // filled in from the environment, which the entry's env sets
+    ['--lock=%TC%\\..\\truecopy.lock', '--name=fs', '--lock=%TC%\\..\\truecopy.lock', '--', 'node', 'server.js'],
+    ['--name=%X%', '--name=%X%', '--', 'node', 'server.js'],
+    ['a|b', '--name=fs', '--', 'node', 'a|b'],
+    ['>out', '--name=fs', '--', 'node', 'server.js', '>out'],
+    ['^', '--name=fs', '--', 'node', '^'],
+  ]) {
+    const r = read(...rest);
+    assert.equal(r.wrapped, true, 'still a gate install and uninstall recognise');
+    assert.equal(gateConcern(r.gate), `the gate runs behind cmd, which reads ${JSON.stringify(what)} as syntax of its own, so what runs is not the line the config lists`);
+  }
+  // without cmd in front nothing reads the line but the program itself
+  const direct = unwrapLaunch('truecopy-mcp', ['--name=fs', '--', 'node', 'a&b'], { platform: 'win32' });
+  assert.equal(gateConcern(direct.gate), null);
 });

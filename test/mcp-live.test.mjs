@@ -547,7 +547,7 @@ test('mcp status compares the lock the gate actually opens, from the directory t
   assert.equal(rows().sub.mismatch, 'the gate reads another lock: packages/api/canon.lock');
   fs.rmSync(path.join(p.dir, 'packages', 'api', 'canon.lock'));
   assert.equal(r.subfixed.gated, true, 'a --lock is read from the directory the server starts in');
-  assert.deepEqual([r.lost.gated, r.lost.mismatch], [false, 'the directory the server starts in (${TC_NOWHERE}/x) cannot be resolved here']);
+  assert.deepEqual([r.lost.gated, r.lost.mismatch], [false, "the directory the server starts in (${TC_NOWHERE}/x) names a variable, and its value is whatever the client's environment holds"]);
 
   // against another lock that also pins the name: a gate with no --lock does not read it
   r = rows('--lock', 'ci/truecopy.lock');
@@ -592,7 +592,13 @@ test('a server that starts in a linked directory is not counted, and install lea
   assert.deepEqual([rows.nowhere.gated, rows.nowhere.mismatch], [false, 'the directory the server starts in (no-such-dir) does not exist here']);
   assert.equal(p.run('mcp', 'status', '--strict').status, 1);
 
-  // install does not guess a --lock for a directory it cannot vouch for
+  // install leaves it alone, also when the gate is there already with a --lock of its own
+  const asIs = p.read('.mcp.json');
+  const kept = p.run('mcp', 'install', '--command', 'truecopy-mcp', '--strict');
+  assert.match(kept.stdout, /linked\s+left as is: the directory the server starts in \(api\) is reached through a link/);
+  assert.match(kept.stdout, /nowhere\s+left as is: the directory the server starts in \(no-such-dir\) does not exist here/);
+  assert.equal(p.read('.mcp.json'), asIs, 'nothing was rewritten');
+  // and does not guess a --lock for a directory it cannot vouch for
   const write = (cwd) => fs.writeFileSync(path.join(p.dir, '.mcp.json'), JSON.stringify({ mcpServers: { linked: { command: own[0], args: own.slice(1), cwd } } }));
   write('api');
   const left = p.run('mcp', 'install', '--command', 'truecopy-mcp');
@@ -631,6 +637,26 @@ test('a lock the gate reaches through a link is not counted, whatever it leads t
   assert.deepEqual([rows.viaDir.gated, rows.viaDir.mismatch], [false, through('here/truecopy.lock')]);
   // from this process /proc/self/cwd is the project; from the gate it is sub/
   if (rows.viaProc) assert.deepEqual([rows.viaProc.gated, rows.viaProc.mismatch], [false, through('/proc/self/cwd/truecopy.lock')]);
+
+  // A path that comes out at the right file, on paper and on disk, and still
+  // passed a link on the way: sub/link is /proc/self/cwd/x/y, so from here
+  // `link/../../truecopy.lock` is the project's lock, and from a gate started
+  // in sub/ it is sub/truecopy.lock.
+  if (process.platform === 'linux') {
+    fs.mkdirSync(path.join(p.dir, 'x', 'y'), { recursive: true });
+    fs.mkdirSync(path.join(p.dir, 'sub', 'x', 'y'), { recursive: true });
+    fs.symlinkSync('/proc/self/cwd/x/y', path.join(p.dir, 'sub', 'link'));
+    fs.writeFileSync(path.join(p.dir, '.mcp.json'), JSON.stringify({ mcpServers: { plain: { ...gate('plain', '--lock=link/../../truecopy.lock').raw, cwd: 'sub' } } }));
+    const row = p.run('mcp', 'status', '--json').json().servers[0];
+    assert.deepEqual([row.gated, row.mismatch], [false, through('link/../../truecopy.lock')]);
+  }
+  // a path the client fills in from its environment is not one status can follow
+  fs.writeFileSync(path.join(p.dir, '.mcp.json'), JSON.stringify({ mcpServers: { plain: gate('plain', '--lock=${TC_LOCK_DIR:-.}/truecopy.lock').raw } }));
+  const filled = p.run('mcp', 'status', '--json').json().servers[0];
+  assert.deepEqual([filled.gated, filled.mismatch], [false, "the gate's --lock (${TC_LOCK_DIR:-.}/truecopy.lock) names a variable, and its value is whatever the client's environment holds"]);
+  // the directory the client was opened in is this one
+  fs.writeFileSync(path.join(p.dir, '.mcp.json'), JSON.stringify({ mcpServers: { plain: gate('plain', '--lock=${workspaceFolder}/truecopy.lock').raw } }));
+  assert.equal(p.run('mcp', 'status', '--json').json().servers[0].gated, true);
 
   // the lock a gate finds by default counts only when it is a file, not a link
   fs.writeFileSync(path.join(p.dir, '.mcp.json'), JSON.stringify({ mcpServers: { plain: { command: 'truecopy-mcp', args: ['--name=plain', '--', ...own], cwd: 'sub' } } }));
@@ -703,6 +729,18 @@ test('a manifest goes to disk only together with its pin, inside the lock update
   const kept = [];
   updateLock(lockPath, (lock, ctx) => { ctx.undo(() => kept.push('undone')); });
   assert.deepEqual(kept, []);
+  // what is left for after the write runs once the lock is on disk, with the guard still held
+  const later = [];
+  updateLock(lockPath, (lock, ctx) => {
+    lock.skills.marker = { source: 'x', kind: 'file', hash: 'h' };
+    ctx.after(() => later.push(`${'marker' in readLock(lockPath).skills ? 'written' : 'not written'}${fs.existsSync(`${lockPath}.guard`) ? ' (guarded)' : ''}`));
+  });
+  assert.deepEqual(later, ['written (guarded)']);
+  // not when the update is skipped, and not when it fails
+  updateLock(lockPath, (lock, ctx) => { ctx.after(() => later.push('skipped')); ctx.skip(); });
+  assert.throws(() => updateLock(lockPath, (lock, ctx) => { ctx.after(() => later.push('failed')); throw new Error('no'); }), /no/);
+  assert.deepEqual(later, ['written (guarded)']);
+  updateLock(lockPath, (lock) => { delete lock.skills.marker; });
 
   // a re-pin replaces file and entry together
   assert.equal(pinManifest(file, two, { lockPath, name: 'fs' }).ok, true);
@@ -768,6 +806,30 @@ test('a manifest replacement that is cut off at any step leaves a lock that veri
   fs.writeFileSync(at.lockPath, JSON.stringify(lock));
   assert.equal(pinManifest(at.file, two, { lockPath: at.lockPath, name: 'fs' }).ok, true);
   assert.ok(fs.existsSync(elsewhere), 'a path that only ends like one is left alone');
+
+  // The extra file is removed only when no entry leads to it, however an entry spells it.
+  // Another command pins it right after this run moved its own pin there:
+  at = setup();
+  let pinnedByOther = null;
+  fs.renameSync = (from, to) => {
+    const done = realRename(from, to);
+    if (path.resolve(to) === path.resolve(at.lockPath) && pinnedByOther === null) {
+      const lock = readLock(at.lockPath);
+      pinnedByOther = lock.skills.fs.source;
+      lock.skills.other = { ...lock.skills.fs, source: `.${path.sep}${path.relative(process.cwd(), pinnedByOther)}` };
+      fs.writeFileSync(at.lockPath, JSON.stringify(lock));
+    }
+    return done;
+  };
+  try { assert.equal(pinManifest(at.file, two, { lockPath: at.lockPath, name: 'fs' }).ok, true); } finally { fs.renameSync = realRename; }
+  assert.match(path.basename(pinnedByOther), /^fs~[0-9a-f]{12}\.json$/);
+  assert.ok(fs.existsSync(pinnedByOther), 'the file another pin took is still there');
+  assert.equal(readLock(at.lockPath).skills.fs.source, at.file);
+  assert.equal(verify({ lockPath: at.lockPath }).ok, true, 'both pins verify');
+  // and a run that stages nothing removes nothing: the file already holds these bytes
+  assert.equal(pinManifest(at.file, two, { lockPath: at.lockPath, name: 'fs' }).ok, true);
+  assert.ok(fs.existsSync(pinnedByOther));
+  assert.equal(verify({ lockPath: at.lockPath }).ok, true);
 
   // a first pin that is cut off leaves no pin and no file
   const dir = fs.mkdtempSync(path.join(baseDir, 'cut-'));

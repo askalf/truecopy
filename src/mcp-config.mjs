@@ -77,6 +77,7 @@ export function gateConcern(gate, env = {}) {
   if (gate.version && !newerThan(gate.version, LAST_RELEASE_WITHOUT_INSTRUCTIONS_GATE)) {
     return `the gate is pinned to truecopy ${gate.version}, which passes a server's instructions through unread (releases after ${LAST_RELEASE_WITHOUT_INSTRUCTIONS_GATE} check them)`;
   }
+  if (gate.cmdSyntax !== undefined) return `the gate runs behind cmd, which reads ${JSON.stringify(gate.cmdSyntax)} as syntax of its own, so what runs is not the line the config lists`;
   const redirect = Object.keys(env && typeof env === 'object' ? env : {}).find(redirectsGate);
   if (redirect) return `the entry's env sets ${redirect}, which decides what runs as the gate`;
   return null;
@@ -90,7 +91,10 @@ export function gateConcern(gate, env = {}) {
 // not a sandbox.
 function redirectsGate(name) {
   const n = String(name).toUpperCase();
-  return ['PATH', 'PATHEXT', 'COMSPEC', 'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT'].includes(n)
+  return ['PATH', 'PATHEXT', 'COMSPEC', 'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT',
+    // where npm and npx read the user's own settings and keep their cache, and which certificates Node trusts
+    'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
+    'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR'].includes(n)
     || n.startsWith('NPM_CONFIG_') || n.startsWith('DYLD_');
 }
 
@@ -175,8 +179,16 @@ export function unwrapLaunch(command, args = [], { platform = process.platform }
   if (sep < 0 || sep === tokens.length - 1) return asIs;
   const gate = gateFlags(tokens.slice(at + 1, sep));
   if (!gate) return asIs;
-  return { wrapped: true, command: tokens[sep + 1], args: tokens.slice(sep + 2), gate: { ...gate, version, programs } };
+  // Behind `cmd /c` the whole line is read by cmd before anything runs: `&`
+  // ends the gate's command and starts another, `%NAME%` is filled in from the
+  // environment. The first such token is kept for gateConcern; the launch is
+  // still a gate `mcp install` and `mcp uninstall` know how to handle.
+  const cmdSyntax = programs.length && programs[0] === tokens[0] && at >= 2 && /^\/c$/i.test(tokens[1] ?? '')
+    ? tokens.slice(2).find((t) => CMD_SYNTAX.test(t)) : undefined;
+  return { wrapped: true, command: tokens[sep + 1], args: tokens.slice(sep + 2), gate: { ...gate, version, programs, ...(cmdSyntax === undefined ? {} : { cmdSyntax }) } };
 }
+// Characters cmd acts on outside (and `%` also inside) quotes.
+const CMD_SYNTAX = /[%^&|<>"\r\n]/;
 
 /**
  * Whether `prefix` is a way to run the gate that unwrapLaunch will recognise
