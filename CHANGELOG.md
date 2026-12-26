@@ -11,7 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 truecopy now takes an MCP server from the client config to an enforced pin:
 `add --mcp` captures and pins what each server serves, `mcp install` puts the
 gate in front of it, and `verify --mcp` holds the running server to the pin.
-The guide is [docs/mcp.md](docs/mcp.md).
+The guide is [docs/mcp.md](https://github.com/askalf/truecopy/blob/master/docs/mcp.md).
 
 **Upgrading a setup that already runs `truecopy-mcp`:**
 - A server's `instructions` are now held to the pin. A pin made by an earlier
