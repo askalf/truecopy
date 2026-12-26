@@ -816,7 +816,8 @@ test('a manifest replacement that is cut off at any step leaves a lock that veri
     if (path.resolve(to) === path.resolve(at.lockPath) && pinnedByOther === null) {
       const lock = readLock(at.lockPath);
       pinnedByOther = lock.skills.fs.source;
-      lock.skills.other = { ...lock.skills.fs, source: `.${path.sep}${path.relative(process.cwd(), pinnedByOther)}` };
+      // the same file, spelled another way
+      lock.skills.other = { ...lock.skills.fs, source: `${path.dirname(pinnedByOther)}${path.sep}.${path.sep}${path.basename(pinnedByOther)}` };
       fs.writeFileSync(at.lockPath, JSON.stringify(lock));
     }
     return done;
