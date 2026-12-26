@@ -2,6 +2,7 @@
 // servers of an MCP config, hold them to the pin live, and gate them.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1462,17 +1463,53 @@ test('a config with both server maps is refused by every command, not read as th
   assert.ok(!p.started('fs'));
 });
 
-test('the signing key never reaches a server: not by inheritance, not by ${CANON_SIGNING_KEY}', () => {
+test('no command starts a server while the signing key is in the environment', () => {
+  // A server runs as the same user and can read the environment of the process
+  // that started it, so keeping the variable out of the server's own is not
+  // enough: the key and a server never share a run.
   const p = project({ fs: { tools: TOOLS } });
-  const envFile = path.join(p.dir, 'seen-env.json');
-  p.serve('fs', { tools: TOOLS, envFile });
-  // a syntactically fine value is enough: nothing here signs
-  p.env({ CANON_SIGNING_KEY: 'the-private-key' });
-  assert.equal(p.run('add', '--mcp').status, 0);
-  const seen = JSON.parse(fs.readFileSync(envFile, 'utf8'));
-  assert.ok(!Object.keys(seen).some((k) => k.toUpperCase() === 'CANON_SIGNING_KEY'));
-  assert.ok(!JSON.stringify(seen).includes('the-private-key'));
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519', { privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
+  const key = Buffer.from(privateKey).toString('base64');
+  p.env({ CANON_HOME: path.join(p.dir, 'home'), CANON_SIGNING_KEY: key });
+  const own = p.config().mcpServers.fs;
+  for (const args of [['scan', '--mcp'], ['add', '--mcp'], ['add', '--mcp', '--sign'], ['verify', '--mcp'], ['scan', '--mcp-config', '.mcp.json'],
+    ['snapshot', '--name', 'fs', '--', own.command, ...own.args]]) {
+    const r = p.run(...args);
+    assert.equal(r.status, 2, args.join(' '));
+    assert.match(r.stderr, /truecopy: CANON_SIGNING_KEY is set in this environment, and a server started from here could read it there, whatever is taken out of its own: run this without the key, then sign in a run that starts no server \(truecopy add <manifest> --sign\)/, args.join(' '));
+    assert.equal(r.stdout, '', args.join(' '));
+    assert.ok(!p.started('fs'), args.join(' '));
+  }
+  assert.equal(fs.existsSync(path.join(p.dir, 'truecopy.lock')), false);
+  assert.equal(fs.existsSync(path.join(p.dir, '.truecopy')), false);
+  // commands that start nothing are not in the way
+  assert.equal(p.run('mcp', 'status').status, 0);
 
+  // Capture without the key, then sign what was written in a run that starts nothing.
+  p.env({ CANON_SIGNING_KEY: '' });
+  assert.equal(p.run('add', '--mcp').status, 0);
+  assert.ok(p.started('fs'));
+  const unsigned = JSON.parse(p.read('truecopy.lock')).skills.fs;
+  assert.equal(unsigned.sig, undefined);
+  p.forget('fs');
+  p.env({ CANON_SIGNING_KEY: key });
+  const signed = p.run('add', '.truecopy/mcp/fs.json', '--sign');
+  assert.equal(signed.status, 0, signed.stdout + signed.stderr);
+  assert.match(signed.stdout, /pinned fs .* signed/);
+  assert.ok(!p.started('fs'), 'signing starts nothing');
+  const entry = JSON.parse(p.read('truecopy.lock')).skills.fs;
+  assert.deepEqual([entry.kind, entry.source, entry.hash, !!entry.sig], ['mcp', '.truecopy/mcp/fs.json', unsigned.hash, true]);
+  // the signed pin is the one the live check holds the server to, launch included
+  p.env({ CANON_SIGNING_KEY: '' });
+  fs.writeFileSync(path.join(p.dir, 'ci.pub'), publicKey);
+  assert.equal(p.run('trust', 'add', 'ci.pub', '--name', 'ci', '--repo').status, 0);
+  const live = p.run('verify', '--mcp', '--require-signed', '--json').json();
+  assert.deepEqual(live.live.map((s) => [s.name, s.status]), [['fs', 'ok']]);
+  assert.ok(p.started('fs'));
+});
+
+test('a config cannot ask for the signing key: ${CANON_SIGNING_KEY} is an error', () => {
+  const p = project({ fs: { tools: TOOLS } });
   const cfg = p.config();
   cfg.mcpServers.fs.args.push('--key=${CANON_SIGNING_KEY}');
   fs.writeFileSync(path.join(p.dir, '.mcp.json'), JSON.stringify(cfg));

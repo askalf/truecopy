@@ -35,6 +35,8 @@ const dec64 = (s) => Buffer.from(s, 'base64').toString('utf8');
 // that vouches for scans. Windows environment names ignore case.
 export const SIGNING_KEY_ENV = 'CANON_SIGNING_KEY';
 export const isSigningKeyName = (name) => String(name).toUpperCase() === SIGNING_KEY_ENV;
+/** Whether `env` holds the signing key, under any spelling of its name. */
+export const signingKeyInEnv = (env = process.env) => Object.keys(env).some((k) => isSigningKeyName(k) && !!env[k]);
 
 // A signing key injected via the environment — CI mode. CANON_SIGNING_KEY holds the
 // PRIVATE key (base64-encoded PEM, or a raw PEM); the PUBLIC key is DERIVED from it,

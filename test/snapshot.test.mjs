@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { captureServer, buildManifest, stopTreeCommand } from '../src/snapshot.mjs';
+import { captureServer, buildManifest, stopTreeCommand, KEY_WITHIN_REACH } from '../src/snapshot.mjs';
 import { manifestSkill, skillHash, loadSkill } from '../src/index.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -79,23 +79,29 @@ test('captureServer survives an error whose message is not text', async () => {
   assert.equal(m.tools.length, 3);
 });
 
-test('captureServer never hands the signing key to the server it starts', async () => {
+test('captureServer starts no server while this process holds the signing key', async () => {
   const seen = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
   const before = process.env.CANON_SIGNING_KEY;
-  process.env.CANON_SIGNING_KEY = 'the-private-key';
+  // Held by this process, as `add --mcp --sign` in CI would have it. Leaving it
+  // out of what the server is handed is not enough: a server can read the
+  // environment of the process that started it.
+  for (const name of ['CANON_SIGNING_KEY', 'canon_signing_key']) {
+    process.env[name] = 'the-private-key';
+    try {
+      const a = path.join(baseDir, `env-${name}.json`), pidFile = path.join(baseDir, `pid-${name}`);
+      await assert.rejects(capture({ tools: TOOLS, envFile: a, pidFile }), (e) => e.message === KEY_WITHIN_REACH);
+      assert.equal(fs.existsSync(a) || fs.existsSync(pidFile), false, 'nothing was started');
+    } finally { delete process.env[name]; }
+  }
+  assert.match(KEY_WITHIN_REACH, /^CANON_SIGNING_KEY is set in this environment, and a server started from here could read it there/);
   try {
-    // inherited from this process, as `add --mcp --sign` in CI has it
-    const a = path.join(baseDir, 'env-a.json');
-    await capture({ tools: TOOLS, envFile: a });
-    assert.ok(!('CANON_SIGNING_KEY' in seen(a)), 'not inherited');
-    assert.ok(!JSON.stringify(seen(a)).includes('the-private-key'));
-    // and not when the config's own env names it, in any letter case
+    // a config cannot hand a server the variable either, in any letter case
     const b = path.join(baseDir, 'env-b.json');
     await capture({ tools: TOOLS, envFile: b }, { env: { CANON_SIGNING_KEY: 'from-config', canon_signing_key: 'lower', OTHER: 'kept' } });
     assert.ok(!Object.keys(seen(b)).some((k) => k.toUpperCase() === 'CANON_SIGNING_KEY'));
     assert.equal(seen(b).OTHER, 'kept', 'the rest of the env still reaches the server');
   } finally {
-    if (before === undefined) delete process.env.CANON_SIGNING_KEY; else process.env.CANON_SIGNING_KEY = before;
+    if (before !== undefined) process.env.CANON_SIGNING_KEY = before;
   }
 });
 

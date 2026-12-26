@@ -86,18 +86,25 @@ adheres to [Semantic Versioning](https://semver.org/).
   the root) is reported as flagged and not run, with or without `--force`.
 - **`verify --mcp` runs only a launch somebody pinned.** A server is started
   only when its lock entry verifies and its launch in the config equals the
-  pinned one, so a pull request that edits the config does not get its command
-  run by the check. A server that is not pinned, or pinned without a launch, is
-  reported and not started.
+  pinned one, so a pull request that edits the config alone does not get its
+  command run by the check. The pinned launch lives in the manifest and the
+  lock, so against a pull request that rewrites those too this holds only with
+  a signed pin, `--require-signed` and a trust set from outside the checkout.
+  A server that is not pinned, or pinned without a launch, is reported and not
+  started.
 - **A tool cannot take the name of a non-tool part.** A pin keeps tool hashes
   beside `(manifest)` and `(instructions)`; a tool with one of those names gets
   no part at pin time and is always unvetted at run time, so a server cannot
   pass off a tool's definition as instructions somebody pinned.
-- **The signing key is not handed to a server.** `add --mcp --sign` runs with
-  `CANON_SIGNING_KEY` in its environment; the servers it starts do not inherit
-  it, a config's `env` cannot set it, and `${CANON_SIGNING_KEY}` in a config is
-  an error. Nor does the program that stops a server on Windows: it is the
-  system's own `taskkill.exe`, not one found in the checkout.
+- **No server is started while the signing key is in the environment.** A
+  server runs as the same user and can read the environment of the process
+  that started it, so with `CANON_SIGNING_KEY` set, `scan --mcp`, `add --mcp`,
+  `verify --mcp` and `snapshot` stop before starting anything. Capture without
+  the key, then sign the written manifests in a run that starts no server
+  (`truecopy add .truecopy/mcp/*.json --sign`). A config's `env` cannot set the
+  variable, `${CANON_SIGNING_KEY}` in a config is an error, and the program
+  that stops a server on Windows is the system's own `taskkill.exe`, not one
+  found in the checkout.
 - **`--strict` holds for the whole session.** Under `truecopy-mcp --strict`, a
   problem that shows up after a clean tool list (changed instructions, a
   drifted tool on a later page) takes back the tools already served; they

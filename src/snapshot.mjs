@@ -12,7 +12,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import readline from 'node:readline';
 import path from 'node:path';
-import { isSigningKeyName } from './sign.mjs';
+import { isSigningKeyName, signingKeyInEnv, SIGNING_KEY_ENV } from './sign.mjs';
 
 export const CAPTURE_PROTOCOL = '2025-06-18';
 export const DEFAULT_CAPTURE_TIMEOUT_MS = 60_000;   // room for a cold `npx` fetch of the server
@@ -21,10 +21,20 @@ const MAX_PAGES = 200;
 const STOP_GRACE_MS = 2000;                         // how long a server gets to exit by itself once its stdin closes
 const POSIX = process.platform !== 'win32';
 
+// Why no server is started from a process that has the signing key in its
+// environment. A server is somebody else's code running as the same user, and
+// a process can read the environment of the one that started it
+// (`/proc/<pid>/environ`, and its like elsewhere). Taking the variable out of
+// what the server is handed, as serverEnv does, hides it from a server that
+// only looks at its own. So the key and a server never share a run: capture
+// without it, and sign the written manifest in a run that starts nothing.
+export const KEY_WITHIN_REACH = `${SIGNING_KEY_ENV} is set in this environment, and a server started from here could read it there, whatever is taken out of its own: `
+  + 'run this without the key, then sign in a run that starts no server (truecopy add <manifest> --sign)';
+
 // The environment a server starts in: this process's, plus the config's `env`,
-// minus the signing key. `add --mcp --sign` in CI holds the private key in its
-// environment, and the server being vetted is exactly the party that must not
-// read it. It is removed whoever put it there.
+// minus the signing key, whoever put it there. captureServer does not start a
+// server while this process holds the key at all (KEY_WITHIN_REACH); what is
+// left for this to remove is a config that sets the variable itself.
 function serverEnv(extra) {
   const env = { ...process.env, ...(extra || {}) };
   for (const k of Object.keys(env)) if (isSigningKeyName(k)) delete env[k];
@@ -70,6 +80,7 @@ function errorText(error) {
 export function captureServer({ command, args = [], env, cwd, timeoutMs = DEFAULT_CAPTURE_TIMEOUT_MS, clientVersion = '0.0.0' } = {}) {
   return new Promise((resolve, reject) => {
     if (typeof command !== 'string' || !command) { reject(new Error('no server command to launch')); return; }
+    if (signingKeyInEnv()) { reject(new Error(KEY_WITHIN_REACH)); return; }
     let child;
     try {
       child = spawn(command, args.map(String), {

@@ -4,7 +4,8 @@ An MCP client reads a config file, launches the servers it names, and puts what 
 
 ```bash
 truecopy scan --mcp            # start each server in .mcp.json and poison-scan what it serves
-truecopy add --mcp --sign      # capture each one into .truecopy/mcp/<name>.json and pin it
+truecopy add --mcp             # capture each one into .truecopy/mcp/<name>.json and pin it
+truecopy add .truecopy/mcp/*.json --sign   # sign the pins, in a run that starts no server
 truecopy mcp install           # route each pinned server through truecopy-mcp
 truecopy verify --mcp          # later, and in CI: hold each live server to its pin
 ```
@@ -53,7 +54,16 @@ A snapshot has no config entry behind it, so it pins no launch. The gate enforce
 
 `${VAR}`, `${VAR:-default}` and `${env:VAR}` are expanded from the environment truecopy runs in, and `${workspaceFolder}` is the directory it runs in. A variable the config needs and the environment lacks is an error for that server, and the server is not started. That includes `${input:...}`, which VS Code asks the person for: truecopy has nobody to ask.
 
-The signing key stays with truecopy. `CANON_SIGNING_KEY` is taken out of the environment every server starts in, a config's `env` cannot set it, and `${CANON_SIGNING_KEY}` in a config is an error. `add --mcp --sign` in CI holds the private key, and the server being vetted is the one party that must not read it.
+The signing key and a server never share a run. A server is somebody else's code running as the same user, and a process can read the environment of the one that started it, so leaving `CANON_SIGNING_KEY` out of what the server is handed would not keep it from the key. While the variable is set, `scan --mcp`, `add --mcp`, `verify --mcp` and `snapshot` stop with exit 2 before a config is read. In CI, capture in a step that has no key and sign the manifests it wrote in a step that starts nothing:
+
+```yaml
+- run: npx -y @askalf/truecopy add --mcp
+- run: npx -y @askalf/truecopy add .truecopy/mcp/*.json --sign
+  env:
+    CANON_SIGNING_KEY: ${{ secrets.CANON_SIGNING_KEY }}
+```
+
+The second step pins the same bytes under the same name, now signed, and the launch pinned by the capture stays with them. Where the shell does not expand `*` (cmd, PowerShell), name each manifest. A config's `env` cannot set the variable, and `${CANON_SIGNING_KEY}` in a config is an error. On a workstation `add --mcp --sign` signs with the machine's own key. A server you run there can reach what your account can, with or without truecopy, which is one more reason to keep the key that publishes pins in CI.
 
 A remote server (`url`, or `type` `http` or `sse`) is skipped: truecopy opens no network connection of its own, and `truecopy-mcp` gates stdio servers. To gate one, launch it through a stdio bridge such as `mcp-remote`; it is then a stdio server like any other.
 
@@ -64,7 +74,7 @@ An entry with an `envFile` is not captured either: the client loads that file in
 `scan --mcp`, `add --mcp` and `verify --mcp` start the servers the config names, with the config's `env`, the way your MCP client would. Each launch is announced on stderr before it happens, by server name and executable; argument values are not printed, because that is where a stdio bridge carries its API key. There is no shell in between. Two limits:
 
 - A launch command the detection engine rates dangerous (a download piped to a shell, a recursive delete of the root) is never started from a config. It is judged twice, as the config spells it and with its variables and defaults filled in, so a command assembled from `${VAR:-default}` pieces is read as the line that would run. It is reported as flagged. `--force` does not change that. If you typed the command yourself, `truecopy snapshot --force` starts it.
-- `verify --mcp` starts a server only when its lock entry verifies and the launch in the config is the one that was pinned. A pull request that edits `.mcp.json` does not get its new command run by the check.
+- `verify --mcp` starts a server only when its lock entry verifies and the launch in the config is the one that was pinned. The pinned launch is read from the manifest and the lock, which sit in the same checkout as the config: a pull request that edits `.mcp.json` alone does not get its new command run by the check, and one that rewrites the manifest and the lock to match is stopped only where the pin is signed, `--require-signed` is on and the trust set does not come from the pull request (`--trust <file>` outside the checkout).
 
 `scan --mcp` and `add --mcp` start everything else the config names, so run them where you would run the client. For a repository you do not trust yet, read its `.mcp.json` first.
 

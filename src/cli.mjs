@@ -8,7 +8,8 @@ import path from 'node:path';
 import { scan, pin, unpin, verify, diff, readLock, resolveLock, ensureKey, keyId, trustKey, untrustKey, listTrust, loadSkill, skillHash, scanSkill } from './index.mjs';
 import { discoverClaudeSkills, discoverClaudePluginSkills, discoverMarketplaceSkills, resolveClaudeSkill } from './claude.mjs';
 import { readMcpConfig, splitCommand, DEFAULT_MCP_CONFIG, DEFAULT_MANIFEST_DIR } from './mcp-config.mjs';
-import { captureServer, buildManifest, DEFAULT_CAPTURE_TIMEOUT_MS } from './snapshot.mjs';
+import { captureServer, buildManifest, DEFAULT_CAPTURE_TIMEOUT_MS, KEY_WITHIN_REACH } from './snapshot.mjs';
+import { signingKeyInEnv } from './sign.mjs';
 import { captureConfigServer, scanLaunch, manifestPaths, writeManifest, pinManifest, verifyLive, mcpStatus, gateConfig, ungateConfig } from './mcp-live.mjs';
 
 // This build's version — so `hook install` can PIN the gate command to a git tag
@@ -99,9 +100,12 @@ const captureTimeoutMs = () => {
   if (typeof t !== 'string' || !Number.isFinite(n) || n <= 0) throw new UsageError('--timeout takes a number of seconds');
   return Math.round(n * 1000);
 };
+// Said once, before a config is read or anything is started, rather than once
+// per server by the capture itself.
+const refuseKeyWithinReach = () => { if (signingKeyInEnv()) throw new UsageError(KEY_WITHIN_REACH); };
 // Read every live option before a command does any work, so a bad flag stops it
 // with exit 2 instead of failing halfway through. → null when --mcp is not on.
-const liveSetup = () => (mcpOn() ? liveOpts() : (captureTimeoutMs(), null));
+const liveSetup = () => (mcpOn() ? (refuseKeyWithinReach(), liveOpts()) : (captureTimeoutMs(), null));
 const usageError = (e) => { process.stderr.write(`truecopy: ${e.message}\n`); return 2; };
 // The launch goes to stderr before the server starts: truecopy is about to run
 // a command from a config file, and the person at the terminal should see which.
@@ -386,7 +390,7 @@ async function runSnapshot() {
     return fail('the launch command is rated dangerous, so the server was not started (use --force to override)');
   }
   let timeoutMs;
-  try { timeoutMs = captureTimeoutMs(); } catch (e) { if (e instanceof UsageError) return usageError(e); throw e; }
+  try { refuseKeyWithinReach(); timeoutMs = captureTimeoutMs(); } catch (e) { if (e instanceof UsageError) return usageError(e); throw e; }
   let capture;
   try { capture = await captureServer({ command: post[0], args: post.slice(1), timeoutMs, clientVersion: PKG_VERSION || '0.0.0' }); }
   catch (e) { return fail(e.message); }
