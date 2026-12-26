@@ -136,8 +136,10 @@ test('a taskkill in the directory the capture runs in is not what stops the serv
   fs.copyFileSync(process.execPath, path.join(dir, 'taskkill.exe'));
   const pidFile = path.join(dir, 'server.pid');
   const call = { command: process.execPath, args: stub({ tools: TOOLS, pidFile, stubborn: true }), timeoutMs: 15_000 };
-  const script = `import(${JSON.stringify(pathToFileURL(path.join(here, '..', 'src', 'snapshot.mjs')).href)}).then((m) => m.captureServer(${JSON.stringify(call)})).then((r) => console.log(r.tools.length))`;
-  const r = spawnSync(process.execPath, ['-e', script], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+  // the module and the call go in as arguments, so the script itself is fixed text
+  const script = 'import(process.argv[1]).then((m) => m.captureServer(JSON.parse(process.argv[2]))).then((r) => console.log(r.tools.length))';
+  const module = pathToFileURL(path.join(here, '..', 'src', 'snapshot.mjs')).href;
+  const r = spawnSync(process.execPath, ['-e', script, module, JSON.stringify(call)], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
   assert.equal(r.stdout.trim(), '3', r.stderr);
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   assert.equal(alive(Number(fs.readFileSync(pidFile, 'utf8'))), false, 'the real taskkill ran');
