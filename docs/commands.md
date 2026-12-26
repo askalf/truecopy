@@ -21,7 +21,15 @@ truecopy remove old-skill                # un-pin a deprecated skill — drops i
 truecopy guard -- npm start              # verify the lock, then launch only if it's clean
 truecopy add --claude --claude-plugins --sign   # pin every Claude Code skill — project, user, and marketplace-plugin scope
 truecopy hook install                    # …and wire the invocation-time gate into .claude/settings.json
+truecopy add --mcp                       # start every stdio server in .mcp.json, capture its tools and instructions, pin them
+truecopy add .truecopy/mcp/filesystem.json --sign   # sign a reviewed pin by name, in a job that starts no server (with CANON_SIGNING_KEY set, nothing is started)
+truecopy mcp install                     # route each pinned server through truecopy-mcp (mcp uninstall undoes it, mcp status shows where things stand)
+truecopy mcp status --strict --trust-gate /opt/truecopy/src/mcp-cli.mjs   # count a gate reached by an absolute path you vouch for
+truecopy verify --mcp                    # hold each live server to its pin: a changed, added or removed tool is drift, and so is a changed launch
+truecopy snapshot --name fs --out fs.json -- <server cmd>   # capture one server from its command line
 ```
+
+The MCP commands are covered in [Gate MCP servers](mcp.md).
 
 Run the whole story: `npm run demo`.
 
@@ -29,7 +37,7 @@ Run the whole story: `npm run demo`.
 
 | Source | Identity (what's hashed) | What's scanned |
 |---|---|---|
-| an **MCP manifest** (`.json` with a `tools` array) | the canonical tool set | every tool's name + description + schema |
+| an **MCP manifest** (`.json` with a `tools` array; `add --mcp` writes one from the live server) | the canonical tool set | every tool's name + description + schema, and the server's `instructions` |
 | a **skill directory** (`SKILL.md` + files) | a manifest of per-file hashes | the instruction/text files |
 | a single **file** | its bytes | its text |
 

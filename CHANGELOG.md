@@ -6,6 +6,145 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **`--mcp`: pin the servers in your MCP config without writing a manifest.**
+  `truecopy add --mcp` reads `.mcp.json` (or the file `--mcp-config` names:
+  `.cursor/mcp.json`, `.vscode/mcp.json`, Claude Desktop's config), starts each
+  stdio server the way the client would, captures its tools and `instructions`
+  over a real MCP handshake, writes them to `.truecopy/mcp/<name>.json` and pins
+  that file. `truecopy scan --mcp` does the same and only scans. Until now a
+  server could be pinned only from a manifest somebody wrote by hand.
+- **`truecopy verify --mcp` holds each live server to its pin.** It starts every
+  pinned server in the config and compares what it serves now with the lock, so
+  a silent upstream update is `drifted` with the added, removed and changed
+  tools named. `--strict` also fails a server that is in the config and not in
+  the lock; `--json` adds a `live` array.
+- **A captured manifest pins how its server is launched.** `add --mcp` records
+  `launchSha256`, the hash of the server's `command`, `args`, `env` and `cwd`
+  as the config spells them. The launch line itself is not written down, and
+  `env` values never are. `verify --mcp` starts a server only while the config
+  still hashes to it; a launch that changed is `drifted` with `(launch)` named.
+- **`truecopy mcp install` puts the gate in front of every pinned server.** It
+  rewrites each server's launch in the config to run behind `truecopy-mcp`,
+  pinned to the running release, and keeps `env`, everything else in the file,
+  and the file's indentation and permissions. It is idempotent, and a gate that
+  is already `--strict` or pointed at a `--lock` stays that way on a re-run;
+  `mcp uninstall` restores the original launch, and `mcp status` shows which
+  servers are pinned and gated (`--strict` exits 1 when one is not). `gated`
+  means the config runs the server through the gate, under its own `--name`,
+  that the gate is not pinned to a release that passes instructions through
+  (0.10.6 or earlier), that the entry's `env` does not decide what runs as the
+  gate, that every absolute path on the way to the gate is one named with
+  `mcp status --trust-gate <path>` and written the way the filesystem spells
+  it, that the file the gate opens from the directory the server starts in is
+  the lock being checked, that neither that directory nor that lock passes a
+  link or names a variable, that the entry has no field (such as `envFile`)
+  that may change how the gate is started, and that behind `cmd /c` no token
+  is one cmd reads as its own syntax; a server with a `cwd` of its own gets
+  the `--lock` it needs. `mcp install` does not put a launch behind `cmd /c`
+  when cmd would read one of its arguments as syntax.
+- **`truecopy snapshot --name <n> -- <server cmd>`** captures one server from
+  its command line, to stdout or `--out <file>`.
+- **The library exports the same pieces**: `captureServer`, `buildManifest`,
+  `verifyLive`, `gateConfig`, `ungateConfig`, `mcpStatus`, `readMcpConfig`.
+
+### Changed
+- **`truecopy-mcp` now holds a server's `instructions` to the pin.** A client
+  puts the `instructions` from `initialize` in front of the model next to the
+  tool descriptions, and the gate passed them through unread. They are now
+  served only when they match the pin; changed, unpinned or poisoned
+  instructions are removed from the reply (the session still starts), and under
+  `--strict` every tool of that server is blocked. A pin records them as an
+  `(instructions)` part, hashed apart from the way tools are hashed. **A server pinned by an earlier release has no such
+  part, so if it sends instructions the gate removes them until it is pinned
+  again.** Its tools are still served by the default gate; behind a `--strict`
+  gate they are blocked along with the instructions, so pin again (`truecopy
+  add --mcp`, or `truecopy add <manifest>` with the instructions in it) before
+  upgrading a strict gate. A server that sends no instructions is unaffected.
+- **A manifest's `instructions` are scanned as text, not only as JSON.** Inside
+  the manifest's JSON a line break is the two characters `\n`, so an injection
+  wrapped over two lines did not match. A manifest that carries one now scans
+  `flagged`.
+
+### Fixed
+- **`truecopy-mcp` reports a server command it cannot start.** A command that
+  was not on `PATH` ended the proxy with an uncaught exception and a stack
+  trace in the client's log. It now says which command failed and exits 127.
+- **A large report written to a pipe arrives whole.** The CLI exited as soon as
+  a command returned, which dropped whatever a slow reader had not taken yet:
+  `verify --json` and other long output could arrive cut off. It now waits for
+  its output to be handed over before it exits.
+- **`truecopy add` does not pin a source that changed while it was scanned.**
+  The source is read once more inside the lock update; when it no longer
+  hashes the same, nothing is pinned and the command says to run it again.
+
+### Security
+- **A launch command rated dangerous is never started from a config.** `--mcp`
+  runs what the config names, so the launch line is classified first, both as
+  written and with its `${VAR:-default}` parts filled in: one the detection
+  engine blocks outright (a download piped to a shell, a recursive delete of
+  the root) is reported as flagged and not run, with or without `--force`.
+- **`verify --mcp` runs only a launch somebody pinned.** A server is started
+  only when its lock entry verifies and its launch in the config equals the
+  pinned one, so a pull request that edits the config alone does not get its
+  command run by the check. The pinned launch lives in the manifest and the
+  lock, so against a pull request that rewrites those too this holds only with
+  a signed pin, `--require-signed` and a trust set from outside the checkout.
+  A server that is not pinned, or pinned without a launch, is reported and not
+  started.
+- **A tool cannot take the name of a non-tool part.** A pin keeps tool hashes
+  beside `(manifest)` and `(instructions)`; a tool with one of those names gets
+  no part at pin time and is always unvetted at run time, so a server cannot
+  pass off a tool's definition as instructions somebody pinned.
+- **No server is started while the signing key is in the environment.** A
+  server runs as the same user and can read the environment of the process
+  that started it, so with `CANON_SIGNING_KEY` set, `scan --mcp`, `add --mcp`,
+  `verify --mcp` and `snapshot` stop before starting anything, and the runtime
+  gate (`truecopy-mcp`) exits 2 without starting its server: start the MCP
+  client without the key. Capture without the key and put the manifests
+  through review; sign each reviewed one by name in a job of its own, on a
+  fresh runner that starts no server
+  (`truecopy add .truecopy/mcp/<name>.json --sign`). A config's `env` cannot set the
+  variable, `${CANON_SIGNING_KEY}` in a config is an error, and the program
+  that stops a server on Windows is the system's own `taskkill.exe`, not one
+  found in the checkout.
+- **`--strict` holds for the whole session.** Under `truecopy-mcp --strict`, a
+  problem that shows up after a clean tool list (changed instructions, a
+  drifted tool on a later page) takes back the tools already served; they
+  stayed callable before. No later list brings one back.
+- **`add --mcp` writes manifests only where it says.** It refuses a symlink on
+  the manifest's path, a file another pin names as its source (however that
+  source is spelled), a pinned skill's directory, the lock, the MCP config and
+  any existing file that is not an earlier capture of the same server, and
+  creates its temporary
+  files exclusively. A manifest is written only inside a lock update, so a pin
+  that fails leaves the previous manifest untouched and no other command can
+  pin bytes that were only provisional. Bytes a pin points at are never
+  replaced: a changed manifest is written next to the old one first, so a run
+  that is cut off leaves a lock that still verifies.
+- **`mcp install` and `mcp uninstall` replace the config they read.** The path
+  is resolved once by the filesystem and used for both, so a path such as
+  `api/../config.json`, where `api` is a link, no longer has one file read and
+  another replaced.
+- **`truecopy verify` checks the part hashes of an MCP pin against its
+  manifest.** The gate serves a tool or a server's instructions on the strength
+  of the per-part hashes in the lock, and a signature covers the manifest hash
+  only. A lock edited to vouch for different instructions, a changed tool or an
+  extra tool, with the manifest and its signature left alone, now verifies as
+  `drifted`. A part the lock lacks is not an edit.
+- **An entry's kind has to be its source's.** A signed skill relabelled `mcp`
+  in the lock kept its valid signature; `truecopy verify` now reports it as
+  `drifted`, and `truecopy-mcp --name` takes only an entry pinned as an MCP
+  server.
+- **`add --mcp` replaces only an MCP pin.** A server whose name is already
+  pinned as a skill is refused; the name comes from the config. The check is
+  repeated inside the lock update, so a skill pinned while a capture is being
+  signed is not replaced either.
+- **A config with both `mcpServers` and `servers` is refused**, so an empty map
+  cannot hide the servers a client starts from the other.
+- **Launch arguments stay out of the log.** The line that announces a launch
+  names the server and its executable only.
+
 ## [0.10.6] - 2026-11-13
 
 No change to shipped code. npm shows the README inside the published package,

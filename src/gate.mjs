@@ -4,6 +4,7 @@
 // agent. This is the runtime half of canon: vet (scan/add) → pin → ENFORCE.
 import { sha256, canonicalJson } from './hash.mjs';
 import { scanSkill } from './scan.mjs';
+import { INSTRUCTIONS_PART, RESERVED_PARTS, instructionsHash } from './skill.mjs';
 
 export const toolHash = (t) => sha256(canonicalJson(t));   // export it for mcp.mjs
 
@@ -32,13 +33,17 @@ export function gateTools(tools = [], entry = null) {
   // part isn't re-blocked. Everything else flagged (unpinned, drifted, or pinned
   // clean and re-flagged by newer detection) is never served.
   const acceptedFinding = (t, h) =>
-    entry && entry.verdict === 'flagged' && nameCounts[t.name] === 1 && Object.hasOwn(parts, t.name) && parts[t.name] === h;
+    entry && entry.verdict === 'flagged' && nameCounts[t.name] === 1 && !RESERVED_PARTS.has(t.name) && Object.hasOwn(parts, t.name) && parts[t.name] === h;
   const report = tools.map((t) => {
     const h = toolHash(t);
     const status =
       poisoned.has(t.name) && !acceptedFinding(t, h) ? 'poisoned' // injection/exfil in name/desc/schema — never serve
         : !entry ? 'unpinned'                  // this server isn't in the lock at all
           : nameCounts[t.name] > 1 ? 'drifted' // duplicate name → not trustworthy by name
+            // `(manifest)` and `(instructions)` share the parts map with the tool
+            // hashes; a tool by one of those names would be compared with a hash
+            // that was never a tool's.
+            : RESERVED_PARTS.has(t.name) ? 'unvetted'     // the name of a non-tool part: never a pinned tool
             : !Object.hasOwn(parts, t.name) ? 'unvetted'  // a tool you never pinned (e.g. silently added)
               : parts[t.name] !== h ? 'drifted' // pinned, but its definition changed
                 : 'vetted';
@@ -46,4 +51,24 @@ export function gateTools(tools = [], entry = null) {
   });
   // allowed keyed by CONTENT HASH so the runtime filter can drop a same-named drifted twin
   return { report, allowed: new Set(report.filter((r) => r.status === 'vetted').map((r) => r.hash)) };
+}
+
+/**
+ * Classify the `instructions` a live server returns from `initialize` against
+ * the pinned entry. A client shows them to the model beside the tool
+ * descriptions, so they pass the same test a tool does: pinned, unchanged and
+ * unpoisoned, or not served.
+ * → vetted | drifted | unvetted | unpinned | poisoned
+ */
+export function gateInstructions(text, entry = null) {
+  const parts = (entry && entry.parts && typeof entry.parts === 'object') ? entry.parts : {};
+  const pinned = Object.hasOwn(parts, INSTRUCTIONS_PART) ? parts[INSTRUCTIONS_PART] : null;
+  const h = instructionsHash(text);
+  const flagged = scanSkill({ scanTargets: [{ name: INSTRUCTIONS_PART, description: text }] }).findings.length > 0;
+  // A --force pin accepted the findings for exactly the pinned text, as it does for a tool.
+  const accepted = !!entry && entry.verdict === 'flagged' && pinned === h;
+  if (flagged && !accepted) return 'poisoned';
+  if (!entry) return 'unpinned';
+  if (pinned === null) return 'unvetted';   // the pin holds no instructions: these were never vetted
+  return pinned === h ? 'vetted' : 'drifted';
 }

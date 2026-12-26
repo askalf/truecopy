@@ -35,6 +35,24 @@ export function detectionInfo(resolveEntry) {
   return det;
 }
 
+/**
+ * redstamp's verdict on a launch command line, before anything is started.
+ * → { tier, why }
+ * `black` is the tier redstamp blocks outright (a download piped to a shell, a
+ * recursive delete of the root); `red` is the tier it asks a person about, and
+ * `npx -y <package>`, the usual way to launch an MCP server, lands there. A
+ * command that cannot be classified counts as black: a guard that failed is not
+ * a reason to run something.
+ */
+export function launchRisk(command, args = []) {
+  try {
+    const v = decide({ tool: 'shell', input: { command: [command, ...args].filter(Boolean).join(' ') } });
+    return { tier: v.tier, why: Array.isArray(v.why) ? v.why : [] };
+  } catch (e) {
+    return { tier: 'black', why: [`the launch command could not be classified: ${e && e.message || e}`] };
+  }
+}
+
 /** Scan a loaded skill for poisoning. → { verdict: 'clean'|'flagged', findings, advisories }
  *
  *  Severity-aware by SURFACE. Long-form skill/file prose flags only on a

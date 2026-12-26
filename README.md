@@ -49,8 +49,8 @@ Commit `truecopy.lock` next to your code, the way you commit `package-lock.json`
 # Claude Code: pin every skill, then check each one at the moment it is invoked
 truecopy add --claude --claude-plugins --sign && truecopy hook install
 
-# any MCP client: launch the server through the proxy; only pinned, unchanged tools get through
-truecopy-mcp --lock truecopy.lock --name filesystem -- <server command>
+# MCP servers: capture and pin every server in .mcp.json, then route each one through the gate
+truecopy add --mcp && truecopy mcp install
 
 # any process: refuse to launch while a pin is bad
 truecopy guard -- npm start
@@ -75,7 +75,7 @@ Agents pull tools from places you do not control: MCP servers, skill marketplace
 | **scan** | <code>truecopy&nbsp;scan</code> | Deterministic poison detection over everything the model will read. Prose in skills is severity-aware: an *instruction* flags, a mere *mention* of a secret path is an advisory. Tool definitions keep the strict any-finding rule. |
 | **pin** | <code>truecopy&nbsp;add</code> | The vetted version goes into `truecopy.lock`: source, content hash, per-part hashes, the verdict and detection engine version at pin time, and optionally an Ed25519 signature. |
 | **verify** | <code>truecopy&nbsp;verify</code> | Every run or CI pass re-hashes and re-scans every pin. Changed bytes are `drifted`; unchanged bytes that newer detection now flags are `poisoned`. Exit 1 on any failure. |
-| **enforce** | hook&nbsp;·&nbsp;proxy&nbsp;·&nbsp;guard | The [runtime gate](docs/runtime-gate.md) keeps an unvetted or drifted tool from reaching the agent at all: the Claude Code hook, the `truecopy-mcp` proxy, and the `guard` launch gate. |
+| **enforce** | hook&nbsp;·&nbsp;proxy&nbsp;·&nbsp;guard | The [runtime gate](docs/runtime-gate.md) keeps an unvetted or drifted tool from reaching the agent at all: the Claude Code hook, the `truecopy-mcp` proxy (`mcp install` puts it in front of every server in your MCP config), and the `guard` launch gate. |
 
 A lock entry, as committed in this repo's own [`truecopy.lock`](truecopy.lock):
 
@@ -121,13 +121,14 @@ Exit codes: `0` when every pin is `ok`, `1` on any failure. The Claude Code hook
 | Surface | Checked | A bad pin |
 |---|---|---|
 | **Claude Code skills**<br>project, user and marketplace plugins<br><code>hook&nbsp;install</code> | The moment a skill is invoked, against the exact directory about to run | Blocked, and the model is told the skill drifted or turned poisonous. <code>--strict</code> makes the lock a whitelist that fails closed. [More](docs/claude-code.md) |
-| **MCP servers**<br>any client that launches stdio servers<br><code>truecopy-mcp</code> | Every <code>tools/list</code> response, and every call against it | Stripped from <code>tools/list</code>, and a call to it errors. <code>--strict</code> blocks the whole server. [More](docs/runtime-gate.md) |
+| **MCP servers**<br>any client that launches stdio servers<br><code>mcp&nbsp;install</code> | Every <code>tools/list</code> response, every call against it, and the server's <code>instructions</code> | Stripped from <code>tools/list</code>, and a call to it errors; changed instructions are removed. <code>--strict</code> blocks the whole server. [More](docs/mcp.md) |
 | **Process launch**<br><code>guard&nbsp;--&nbsp;&lt;cmd&gt;</code> | Before the command starts | The command never starts; exit 1. |
 | **CI**<br><code>askalf/truecopy-action@v1</code> | Every workflow run | The build fails. [In CI](#in-ci) |
+| **Live MCP servers**<br><code>verify&nbsp;--mcp</code> | On demand or on a schedule: each server in the config is started, if its launch is still the pinned one, and compared with its pin | Fails, naming the tools that were added, removed or changed, or the launch that changed. [More](docs/mcp.md#hold-the-live-server-to-its-pin) |
 | **Plugins already installed**<br><code>check-manifest</code> | On demand, against the daily watch | Fails when an installed skill's bytes differ from what the watch vetted, or the watch flagged it. [More](docs/watch.md) |
 | **A marketplace before you install**<br><code>scan&nbsp;--marketplace</code> | On demand, against your clone | Every flagged skill is listed; exit 1. |
 
-What you can pin: an **MCP manifest** (a `.json` holding the server's `tools` array, the shape `tools/list` returns; its other top-level fields, such as the launch `command` and `args`, are hashed and scanned too), a **skill directory** (`SKILL.md` plus its files, hashed per file), or **any single file**.
+What you can pin: an **MCP manifest** (a `.json` holding the server's `tools` array, the shape `tools/list` returns; its other top-level fields, such as the launch `command` and `args`, are hashed and scanned too), a **skill directory** (`SKILL.md` plus its files, hashed per file), or **any single file**. You do not have to write the manifest: `truecopy add --mcp` starts each server in your MCP config, captures its tools and `instructions`, and pins that together with a hash of how the server is launched.
 
 ## In CI
 
@@ -180,7 +181,7 @@ A supply-chain gate has to survive the scrutiny it applies to others.
 
 | Promise | How it holds |
 |---|---|
-| **Offline** | No network calls and no telemetry. You clone or download; truecopy only reads. |
+| **Offline** | No network calls and no telemetry. You clone or download; truecopy only reads. The only processes it starts are the ones you point it at: the command behind `guard`, a server behind `truecopy-mcp`, and the servers in the MCP config you name with `--mcp`. |
 | **Deterministic** | No model in the loop. The same bytes get the same verdict on every machine, every time. |
 | **One runtime dependency** | [`@askalf/redstamp`](https://github.com/askalf/redstamp), the detection engine, pinned to an exact release tarball. It has no dependencies of its own. |
 | **Releases** | `@askalf/truecopy` is published to npm only from CI, through trusted publishing (OIDC) with provenance. Check yours with `npm audit signatures`. |
@@ -188,7 +189,7 @@ A supply-chain gate has to survive the scrutiny it applies to others.
 | **Tested** | Node 20, 22 and 24 on Linux and Node 22 on Windows, plus the packed npm tarball on both. Every row of the [Claude Code policy table](docs/claude-code.md) was also verified live, each in its own fresh Claude Code session. |
 | **Hardened** | Jazzer.js fuzz targets for canonical JSON, the scanner and the MCP gate; CodeQL; [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/askalf/truecopy); [OpenSSF Best Practices](https://www.bestpractices.dev/projects/14488) passing. |
 
-**What truecopy is not.** It is not a sandbox: once a vetted tool runs, containing what that call does is [redstamp](https://github.com/askalf/redstamp)'s job. A clean scan means no known poisoning shape was found, not that a tool is safe; the pin is what makes your review last. For an MCP server, truecopy pins the surface the model reads (tool names, descriptions and schemas, plus any manifest fields you include, such as the launch command), not the server's code, so pin the server's own version with your package manager as well. Found a gap? [Report it privately](SECURITY.md).
+**What truecopy is not.** It is not a sandbox: once a vetted tool runs, containing what that call does is [redstamp](https://github.com/askalf/redstamp)'s job. A clean scan means no known poisoning shape was found, not that a tool is safe; the pin is what makes your review last. For an MCP server, truecopy pins the surface the model reads (tool names, descriptions and schemas, the server's `instructions`, plus any manifest fields you include, such as the launch command), not the server's code, so pin the server's own version with your package manager as well. Found a gap? [Report it privately](SECURITY.md).
 
 <details>
 <summary><b>FAQ</b></summary>
@@ -203,7 +204,7 @@ A supply-chain gate has to survive the scrutiny it applies to others.
 
 **Can I use it from code?** Yes: `import { scan, pin, verify, diff } from '@askalf/truecopy'`. See [docs/commands.md](docs/commands.md#library).
 
-**Remote (HTTP) MCP servers?** `truecopy-mcp` gates stdio servers. For a remote server, pin a manifest of its `tools/list` and verify it in CI.
+**Remote (HTTP) MCP servers?** `truecopy-mcp` gates stdio servers, and truecopy opens no network connection of its own. Launch the remote server through a stdio bridge such as `mcp-remote` and it is captured, pinned and gated like any other; or pin a manifest of its `tools/list` and verify that in CI.
 
 **Windows?** Supported and tested. In Git Bash, MSYS rewrites Unix-looking path arguments before truecopy sees them; see the [Windows note](docs/runtime-gate.md).
 
@@ -217,6 +218,7 @@ A supply-chain gate has to survive the scrutiny it applies to others.
 |---|---|
 | [Commands, sources and the library](docs/commands.md) | Every command, pinned installs, what you can pin, the library API |
 | [Gate Claude Code skills](docs/claude-code.md) | `hook install`, default vs `--strict`, severity-aware verdicts, per-repo lockdown |
+| [Gate MCP servers](docs/mcp.md) | `add --mcp`, `mcp install`, `verify --mcp`, what a capture holds, what truecopy starts |
 | [Runtime gate](docs/runtime-gate.md) | `truecopy-mcp`, the container and its standalone tools, `truecopy guard`, the Windows note |
 | [Lockfile, signatures and CI](docs/signing-and-ci.md) | The lock format, publisher trust, `--require-signed`, signing in CI |
 | [The marketplace watch](docs/watch.md) | The daily scan and `check-manifest` |
