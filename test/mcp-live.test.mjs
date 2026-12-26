@@ -892,24 +892,34 @@ test('a pin whose directory holds the lock is not refused over the lock\'s own g
 test('a manifest is not written over the lock, the config, or anything that is not a manifest', () => {
   // The directory is the operator's choice and the server's name is the config's:
   // together they can name the very files the command is working with.
-  const p = project({ lock: { tools: TOOLS }, client: { tools: TOOLS }, notes: { tools: TOOLS }, fs: { tools: TOOLS } });
+  const p = project({ lock: { tools: TOOLS }, client: { tools: TOOLS }, notes: { tools: TOOLS }, list: { tools: TOOLS }, theirs: { tools: TOOLS }, fs: { tools: TOOLS } });
   fs.mkdirSync(path.join(p.dir, 'pins'));
   fs.renameSync(path.join(p.dir, '.mcp.json'), path.join(p.dir, 'pins', 'client.json'));
   fs.writeFileSync(path.join(p.dir, 'pins', 'notes.json'), '{"todo":["write the notes"]}\n');
+  // What truecopy can read as a manifest is still not this server's capture:
+  // any JSON array is a tool list to the importer, and so is another server's file.
+  const others = { 'pins/list.json': '["buy milk"]\n', 'pins/theirs.json': JSON.stringify({ name: 'somebody-else', tools: TOOLS }), 'pins/fs.json': JSON.stringify({ name: 'fs', tools: [] }) };
+  for (const [f, text] of Object.entries(others)) fs.writeFileSync(path.join(p.dir, f), text);
   const config = p.read('pins/client.json');
 
   const r = p.run('add', '--mcp-config', 'pins/client.json', '--manifests', 'pins', '--lock', 'pins/lock.json');
   assert.equal(r.status, 1, r.stdout);
   assert.match(r.stdout, /lock: pins\/lock\.json is the lock: a manifest is not written over it/);
   assert.match(r.stdout, /client: pins\/client\.json is the MCP config: a manifest is not written over it/);
-  assert.match(r.stdout, /notes: pins\/notes\.json is there and is not an MCP manifest: add --mcp does not replace it/);
+  assert.match(r.stdout, /notes: pins\/notes\.json is there and is not a capture of "notes": add --mcp does not replace it/);
+  assert.match(r.stdout, /list: pins\/list\.json is there and is not a capture of "list": add --mcp does not replace it/);
+  assert.match(r.stdout, /theirs: pins\/theirs\.json is there and is not a capture of "theirs": add --mcp does not replace it/);
+  assert.equal(p.read('pins/list.json'), others['pins/list.json']);
+  assert.equal(p.read('pins/theirs.json'), others['pins/theirs.json']);
+  // an earlier capture of the same server is what the command is there to replace
   assert.match(r.stdout, /pinned fs/);
+  assert.equal(JSON.parse(p.read('pins/fs.json')).tools.length, TOOLS.length);
   assert.equal(p.read('pins/client.json'), config, 'the config is as it was');
   assert.equal(p.read('pins/notes.json'), '{"todo":["write the notes"]}\n');
   const lock = JSON.parse(p.read('pins/lock.json'));
   assert.deepEqual(Object.keys(lock.skills), ['fs'], 'the lock is a lock, with the one pin that went through');
   assert.equal(p.run('verify', '--lock', 'pins/lock.json').status, 0);
-  assert.deepEqual(fs.readdirSync(path.join(p.dir, 'pins')).sort(), ['client.json', 'fs.json', 'lock.json', 'notes.json']);
+  assert.deepEqual(fs.readdirSync(path.join(p.dir, 'pins')).sort(), ['client.json', 'fs.json', 'list.json', 'lock.json', 'notes.json', 'theirs.json']);
 
   // the same when the lock is there already and the manifest would replace it the long way
   const again = p.run('add', '--mcp-config', 'pins/client.json', '--manifests', 'pins', '--lock', 'pins/lock.json');
@@ -919,6 +929,42 @@ test('a manifest is not written over the lock, the config, or anything that is n
   const spelled = p.run('add', '--mcp-config', 'pins/client.json', '--manifests', 'pins', '--lock', './pins/../pins/lock.json');
   assert.match(spelled.stdout, /lock: pins\/lock\.json is the lock/);
   assert.equal(p.read('pins/client.json'), config);
+});
+
+test('the extra file of a manifest replacement is used only when it already holds the new bytes', () => {
+  const one = { name: 'fs', tools: [TOOLS[0]] }, two = { name: 'fs', tools: TOOLS };
+  const setup = () => {
+    const dir = fs.mkdtempSync(path.join(baseDir, 'extra-'));
+    const at = { lockPath: path.join(dir, 'truecopy.lock'), file: path.join(dir, 'mcp', 'fs.json') };
+    assert.equal(pinManifest(at.file, one, { lockPath: at.lockPath, name: 'fs' }).ok, true);
+    return at;
+  };
+  // where the new bytes would wait: the name comes from what is being pinned
+  let at = setup();
+  let seen = null;
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => { if (/~[0-9a-f]{12}\.json$/.test(String(to))) seen = String(to); return realRename(from, to); };
+  try { assert.equal(pinManifest(at.file, two, { lockPath: at.lockPath, name: 'fs' }).ok, true); } finally { fs.renameSync = realRename; }
+  assert.ok(seen, 'the replacement went through the extra file');
+  const extra = path.basename(seen);
+
+  // somebody's list at that very path is not replaced, and not removed afterwards
+  at = setup();
+  const theirs = path.join(path.dirname(at.file), extra);
+  fs.writeFileSync(theirs, '["buy milk"]\n');
+  const r = pinManifest(at.file, two, { lockPath: at.lockPath, name: 'fs' });
+  assert.equal(r.ok, false);
+  assert.equal(r.why, `${theirs} is there and is not what this run would put there: add --mcp does not replace it. Remove it, or choose another directory with --manifests`);
+  assert.equal(fs.readFileSync(theirs, 'utf8'), '["buy milk"]\n');
+  assert.equal(JSON.parse(fs.readFileSync(at.file, 'utf8')).tools.length, 1, 'the manifest is the one still pinned');
+  assert.equal(verify({ lockPath: at.lockPath }).ok, true);
+
+  // the bytes a cut-off run left there are this run's own
+  fs.writeFileSync(theirs, JSON.stringify(two, null, 2) + '\n');
+  assert.equal(pinManifest(at.file, two, { lockPath: at.lockPath, name: 'fs' }).ok, true);
+  assert.equal(fs.existsSync(theirs), false);
+  assert.equal(JSON.parse(fs.readFileSync(at.file, 'utf8')).tools.length, 2);
+  assert.equal(verify({ lockPath: at.lockPath }).ok, true);
 });
 
 test('a plain add does not pin a source that was replaced while it was being scanned', () => {
@@ -1344,6 +1390,40 @@ test('mcp install does not put a launch behind cmd that cmd would read different
   const direct = gateConfig({ ...at, prefix: ['node', 'C:\\tools\\truecopy\\src\\mcp-cli.mjs'] });
   assert.deepEqual(direct.results.map((x) => x.action), ['updated', 'gated', 'gated', 'gated']);
   assert.deepEqual(p.config().mcpServers.amp.args, ['C:\\tools\\truecopy\\src\\mcp-cli.mjs', '--name=amp', '--', 'node', 'server.js', '&', 'calc.exe']);
+});
+
+test('mcp status does not count a gate whose --name the client fills in', () => {
+  // The entry's key and the gate's --name agree as text. A client that fills
+  // variables into arguments starts the gate with --name=other all the same.
+  const key = '${UNSET:-other}';
+  const p = project({
+    [key]: { raw: { command: 'truecopy-mcp', args: [`--name=${key}`, '--', 'node', 'server.js'] } },
+    other: { raw: { command: 'truecopy-mcp', args: ['--name=other', '--', 'node', 'server.js'] } },
+  });
+  fs.writeFileSync(path.join(p.dir, 'other.json'), JSON.stringify({ name: 'other', tools: TOOLS }));
+  assert.equal(p.run('add', 'other.json').status, 0);
+  assert.equal(p.run('add', 'other.json', '--name', key).status, 0);
+  const rows = Object.fromEntries(p.run('mcp', 'status', '--json').json().servers.map((s) => [s.name, s]));
+  assert.equal(rows.other.gated, true);
+  assert.deepEqual([rows[key].pinned, rows[key].gated, rows[key].mismatch], [true, false, 'the gate\'s --name names a variable the client fills in, so which pin it enforces cannot be told from here']);
+  assert.equal(p.run('mcp', 'status', '--strict').status, 1);
+});
+
+test('mcp install leaves an entry alone when the gate it would write does not read back', () => {
+  // A server with the empty name gets `--name=`, which is no gate flag: the
+  // line would not read back as a gate, so on Windows the check of what cmd
+  // makes of the server's arguments would never have been asked.
+  const p = project({ '': { raw: { command: 'node', args: ['server.js', '&', 'calc.exe'] } }, fs: { raw: { command: 'node', args: ['server.js'] } } });
+  const at = { lockPath: path.join(p.dir, 'truecopy.lock'), configPath: path.join(p.dir, '.mcp.json'), cwd: p.dir, all: true, version: '0.11.0' };
+  fs.writeFileSync(at.lockPath, JSON.stringify({ version: 1, skills: {} }));
+  const before = p.config().mcpServers[''];
+  for (const platform of ['win32', 'linux']) {
+    const r = gateConfig({ ...at, platform });
+    const by = Object.fromEntries(r.results.map((x) => [x.name, x]));
+    assert.deepEqual([by[''].action, by[''].reason], ['skipped', 'the server has no name, so a gate cannot be told which pin to hold it to'], platform);
+    assert.deepEqual(p.config().mcpServers[''], before, platform);
+    assert.ok(['gated', 'unchanged', 'updated'].includes(by.fs.action), platform);
+  }
 });
 
 test('a config with both server maps is refused by every command, not read as the empty one', () => {

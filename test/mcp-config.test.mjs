@@ -358,6 +358,12 @@ test('an env block that decides what runs as the gate is a concern', () => {
     'HOME', 'USERPROFILE', 'AppData', 'XDG_CONFIG_HOME', 'NODE_EXTRA_CA_CERTS']) {
     assert.equal(gateConcern(gate, { TOKEN: 'x', [name]: 'anything' }), `the entry's env sets ${name}, which decides what runs as the gate`, name);
   }
+  // A key is held to what reaches the environment, not to how it is spelled:
+  // `NODE_OPTIONS=--require` with the value `./preload.cjs` is NODE_OPTIONS.
+  for (const key of ['NODE_OPTIONS=--require', 'PATH=', '=x', '', 'A B', '${NAME:-PATH}', 'NODE_OPTION\u017f', 'PATH\u0000']) {
+    assert.equal(gateConcern(gate, { TOKEN: 'x', [key]: './preload.cjs' }), 'key 2 of the entry\'s env is not a plain variable name, so what it sets for the gate cannot be told from here', JSON.stringify(key));
+  }
+  for (const key of ['API_TOKEN', '_x', 'ProgramFiles(x86)', 'my.var', 'my-var']) assert.equal(gateConcern(gate, { [key]: 'x' }), null, key);
 });
 
 test('unwrapLaunch names every program on the way to the gate', () => {

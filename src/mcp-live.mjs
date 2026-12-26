@@ -168,21 +168,33 @@ function sameFile(a, b) {
   if (process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y) return true;
   try { return fileId(x) === fileId(y); } catch { return false; }
 }
+// Whether `raw` is what a capture of server `name` looks like on disk: the
+// object buildManifest writes, under that name, with nothing else in it. This
+// is narrower than what truecopy reads as a manifest on purpose: `["buy milk"]`
+// is a manifest to the importer, and it is somebody's list.
+const CAPTURE_KEYS = new Set(['name', 'launchSha256', 'instructions', 'tools']);
+function isCaptureOf(raw, name) {
+  let j;
+  try { j = JSON.parse(raw); } catch { return false; }
+  return !!j && typeof j === 'object' && !Array.isArray(j) && j.name === name && Array.isArray(j.tools)
+    && Object.keys(j).every((k) => CAPTURE_KEYS.has(k));
+}
 // Why a manifest must not be written at `file`, or null. Two things besides
 // another pin's source (pinConflict) are not a manifest's to replace:
 //  - a file this very operation runs on: the lock, its guard, the client
 //    config. A server named `lock` and `--manifests` pointing at the lock's
 //    directory would otherwise put a manifest where the lock is;
-//  - whatever is already there and is not an MCP manifest.
-function notReplaceable(file, reserved) {
+//  - whatever is already there and is not this run's: `ours(text)` says
+//    whether it is, and `what` names what would have been.
+function notReplaceable(file, reserved, { ours, what }) {
   for (const r of reserved) {
     if (sameFile(file, r.path)) return `${file} is ${r.what}: a manifest is not written over it. Choose another directory with --manifests, or rename the server in the config`;
   }
   let raw;
   try { raw = fs.readFileSync(file, 'utf8'); }
-  catch (e) { if (e && e.code === 'ENOENT') return null; return `${file} is there and cannot be read as a manifest (${e && e.code || 'error'}): add --mcp does not replace it`; }
-  try { if (manifestSkill(JSON.parse(raw), file)) return null; } catch { /* not JSON */ }
-  return `${file} is there and is not an MCP manifest: add --mcp does not replace it. Remove it, or choose another directory with --manifests`;
+  catch (e) { if (e && e.code === 'ENOENT') return null; return `${file} is there and cannot be read (${e && e.code || 'error'}): add --mcp does not replace it`; }
+  if (ours(raw)) return null;
+  return `${file} is there and is not ${what}: add --mcp does not replace it. Remove it, or choose another directory with --manifests`;
 }
 
 // Where the new bytes of a manifest wait while the old ones are still pinned.
@@ -223,7 +235,11 @@ export function pinManifest(file, manifest, { lockPath = resolveLock(), sign = f
   const staged = stagedPath(file, skillHash(skillAt(file)));
   const kept = [{ path: lockPath, what: 'the lock' }, { path: guardPath(lockPath), what: 'the lock\'s guard' }, ...reserved];
   // Everything that speaks against writing at `at`, asked of the lock as it is.
-  const refusal = (lock, at) => pinConflict(lock, at, name) || notReplaceable(at, kept);
+  // `file` may hold an earlier capture of this server and nothing else; the
+  // extra file may hold these very bytes, left by a run that was cut off.
+  const refusal = (lock, at) => pinConflict(lock, at, name) || notReplaceable(at, kept, at === staged
+    ? { ours: (raw) => raw === body, what: 'what this run would put there' }
+    : { ours: (raw) => isCaptureOf(raw, name ?? manifest.name), what: `a capture of "${name ?? manifest.name}"` });
   // Looked for before anything else, so the common refusals cost nothing; the
   // answers that count are the ones given again inside the lock update.
   refuseSymlinks(file);
@@ -282,7 +298,7 @@ export function pinManifest(file, manifest, { lockPath = resolveLock(), sign = f
     // entry at all leads to the file: this server's own has just moved off it,
     // so none is left out of the question. The guard is still held, so no
     // other command can pin the file between the question and the removal.
-    ctx.after(() => { if (!manifestClash(lock, staged)) { try { fs.unlinkSync(staged); } catch { /* already gone */ } } });
+    ctx.after(() => { if (!manifestClash(lock, staged) && !holdsOther(staged, body)) { try { fs.unlinkSync(staged); } catch { /* already gone */ } } });
   });
   return { ...first, source };
 }
@@ -506,6 +522,9 @@ function gateOpens(server, lockFlag, where) {
 //    where it stands, the gate from where it starts.
 function gateMismatch(server, lockPath, where, { trusted = [], platform = process.platform } = {}) {
   const { gate } = server;
+  // Before the comparison: a client that fills variables into arguments hands
+  // the gate another name than the one written, whatever the entry is called.
+  if (gate.name !== null && gate.name.includes('${')) return 'the gate\'s --name names a variable the client fills in, so which pin it enforces cannot be told from here';
   if (gate.name !== server.name) return gate.name === null ? 'the gate is given no --name' : `the gate enforces the pin of "${gate.name}"`;
   const field = unknownLaunchField(server.raw);
   if (field === 'envFile') return 'the entry names an envFile: the client loads it into the gate\'s environment, and truecopy does not read it';
@@ -661,10 +680,21 @@ export function gateConfig({ lockPath = resolveLock(), configPath = DEFAULT_MCP_
     });
     const same = s.raw.command === next.command && JSON.stringify(s.raw.args || []) === JSON.stringify(next.args);
     const written = unwrapLaunch(next.command, next.args, { platform });
-    // Decided before anything is changed. Behind `cmd /c` an argument that was
-    // plain data to the server becomes syntax to cmd: an `&` in it would start
-    // a second command, outside the gate, that no capture ever ran.
-    if (!same && written.wrapped && written.gate.cmdSyntax) {
+    // Both decided before anything is changed. What is written has to read back
+    // as a gate for this server in front of this launch: everything below, and
+    // everything mcp status says later, is asked of that reading.
+    const readsBack = written.wrapped && written.gate.name === name && written.command === s.command
+      && JSON.stringify(written.args) === JSON.stringify(s.args);
+    if (!readsBack) {
+      results.push({ name, action: 'skipped', reason: name === ''
+        ? 'the server has no name, so a gate cannot be told which pin to hold it to'
+        : 'the gate this would write does not read back as a gate for this server, so the entry is left as it is' });
+      continue;
+    }
+    // Behind `cmd /c` an argument that was plain data to the server becomes
+    // syntax to cmd: an `&` in it would start a second command, outside the
+    // gate, that no capture ever ran.
+    if (!same && written.gate.cmdSyntax) {
       const { at, char } = written.gate.cmdSyntax;
       // Named by its place in the entry as it stands, never quoted: it may hold a credential.
       const own = at - [next.command, ...next.args].indexOf('--') - 1;
@@ -678,9 +708,7 @@ export function gateConfig({ lockPath = resolveLock(), configPath = DEFAULT_MCP_
     if (!same) { s.raw.command = next.command; s.raw.args = next.args; changed = true; }
     // The gate as it now stands in the config, held to everything status holds
     // it to, against the lock this run was pointed at.
-    const note = written.wrapped
-      ? gateMismatch({ ...s, gate: written.gate }, lockFlag !== null ? lockFlag : lockPath, { cwd, env }, { platform })
-      : 'this way of running the gate is not one mcp status recognises on this platform';
+    const note = gateMismatch({ ...s, gate: written.gate }, lockFlag !== null ? lockFlag : lockPath, { cwd, env }, { platform });
     results.push({ name, action: same ? 'unchanged' : s.wrapped ? 'updated' : 'gated', strict: isStrict, ...(note ? { note } : {}) });
   }
   if (changed) writeMcpConfig(config);

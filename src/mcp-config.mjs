@@ -85,10 +85,18 @@ export function gateConcern(gate, env = {}) {
   if (gate.version && !newerThan(gate.version, LAST_RELEASE_WITHOUT_INSTRUCTIONS_GATE)) {
     return `the gate is pinned to truecopy ${gate.version}, which passes a server's instructions through unread (releases after ${LAST_RELEASE_WITHOUT_INSTRUCTIONS_GATE} check them)`;
   }
-  const redirect = Object.keys(env && typeof env === 'object' ? env : {}).find(redirectsGate);
+  const keys = Object.keys(env && typeof env === 'object' ? env : {});
+  // Named by its place: a key like `NODE_OPTIONS=--require` carries part of a
+  // value, and what reaches the gate is the variable in front of the `=`.
+  const odd = keys.findIndex((k) => !PLAIN_ENV_NAME.test(k));
+  if (odd >= 0) return `key ${odd + 1} of the entry's env is not a plain variable name, so what it sets for the gate cannot be told from here`;
+  const redirect = keys.find(redirectsGate);
   if (redirect) return `the entry's env sets ${redirect}, which decides what runs as the gate`;
   return null;
 }
+// A name that reaches the environment as it is written, on every platform:
+// no `=`, no `${...}`, nothing a case rule could fold into another name.
+const PLAIN_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_.()-]*$/;
 
 // Environment variables that choose which program a launcher finds or what code
 // it loads first. Set in the entry's `env`, they come from whoever wrote the
