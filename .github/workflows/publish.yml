@@ -99,6 +99,8 @@ jobs:
           # The registry can take minutes to list a version it has accepted:
           # 0.11.0 showed up six minutes after `npm publish` returned. `timeout`
           # holds the whole wait to ten minutes, a slow `npm view` included.
+          # The single quotes are meant: the inner bash expands $1, not this one.
+          # shellcheck disable=SC2016
           if ! timeout --kill-after=10 600 bash -c '
             until npm view "$1" version >/dev/null 2>&1; do
               echo "waiting for $1 to appear on the registry"
