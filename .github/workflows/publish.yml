@@ -24,7 +24,7 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       id-token: write # OIDC trusted publishing (job-scoped)
       contents: read
@@ -94,14 +94,17 @@ jobs:
         run: |
           set -euo pipefail
           v=$(node -p "require('./package.json').version")
+          # The registry can take minutes to list a version it has accepted.
+          # 0.11.0 showed up six minutes after `npm publish` returned, and the
+          # 120 seconds this used to wait failed a release that had gone out.
           found=0
-          for i in $(seq 1 12); do
+          for i in $(seq 1 60); do
             if npm view "@askalf/truecopy@${v}" version >/dev/null 2>&1; then found=1; break; fi
-            echo "waiting for @askalf/truecopy@${v} to appear on the registry (${i}/12)…"
+            echo "waiting for @askalf/truecopy@${v} to appear on the registry (${i}/60)…"
             sleep 10
           done
           if [ "$found" -eq 0 ] && ! npm view "@askalf/truecopy@${v}" version >/dev/null 2>&1; then
-            echo "::error::@askalf/truecopy@${v} not on the registry after 120s"
+            echo "::error::@askalf/truecopy@${v} not on the registry after 10 minutes"
             exit 1
           fi
           consumer="$RUNNER_TEMP/consumer"
