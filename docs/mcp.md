@@ -172,12 +172,18 @@ It runs a command from a config file, so it is strict about which. A server is s
 ```yaml
 on:
   schedule: [{ cron: '17 6 * * *' }]
+permissions:
+  contents: read
 jobs:
   mcp:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false   # keep the job's token off the disk the servers can read
       - run: npx -y @askalf/truecopy verify --mcp --strict
 ```
+
+A server that changed upstream runs before its tools are compared, so what the job holds is what that server can reach. Checkout leaves the job's token on disk unless `persist-credentials` is off, so turn it off in any job that starts servers, a capture job included, and give that job no secrets it can do without.
 
 When a server changed for a reason you accept, or you changed how it is launched, run `truecopy add --mcp` again, read `git diff .truecopy/mcp/`, and commit the manifest with the lock.
