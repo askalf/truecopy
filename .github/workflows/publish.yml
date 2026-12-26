@@ -97,16 +97,17 @@ jobs:
           set -euo pipefail
           v=$(node -p "require('./package.json').version")
           # The registry can take minutes to list a version it has accepted:
-          # 0.11.0 showed up six minutes after `npm publish` returned.
-          deadline=$(( $(date +%s) + 600 ))
-          until npm view "@askalf/truecopy@${v}" version >/dev/null 2>&1; do
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-              echo "::error::@askalf/truecopy@${v} not on the registry after 10 minutes"
-              exit 1
-            fi
-            echo "waiting for @askalf/truecopy@${v} to appear on the registry…"
-            sleep 10
-          done
+          # 0.11.0 showed up six minutes after `npm publish` returned. `timeout`
+          # holds the whole wait to ten minutes, a slow `npm view` included.
+          if ! timeout --kill-after=10 600 bash -c '
+            until npm view "$1" version >/dev/null 2>&1; do
+              echo "waiting for $1 to appear on the registry"
+              sleep 10
+            done
+          ' wait-for-registry "@askalf/truecopy@${v}"; then
+            echo "::error::@askalf/truecopy@${v} not on the registry after 10 minutes"
+            exit 1
+          fi
           consumer="$RUNNER_TEMP/consumer"
           mkdir -p "$consumer"
           cp demo/poisoned-mcp.json "$consumer/"
