@@ -770,6 +770,7 @@ test('a manifest replacement that is cut off at any step leaves a lock that veri
   };
   const staged = (file) => fs.readdirSync(path.dirname(file)).filter((f) => f.includes('~'));
   const tools = (f) => JSON.parse(fs.readFileSync(f, 'utf8')).tools.length;
+  const holds = (f, manifest) => fs.readFileSync(f, 'utf8') === JSON.stringify(manifest, null, 2) + '\n';
   const healed = ({ lockPath, file }) => {
     assert.equal(verify({ lockPath }).ok, true, 'cut off, and the lock still verifies');
     const r = pinManifest(file, two, { lockPath, name: 'fs' });
@@ -831,6 +832,12 @@ test('a manifest replacement that is cut off at any step leaves a lock that veri
   assert.ok(fs.existsSync(pinnedByOther), 'the file another pin took is still there');
   assert.equal(readLock(at.lockPath).skills.fs.source, at.file);
   assert.equal(verify({ lockPath: at.lockPath }).ok, true, 'both pins verify');
+  // and a run that stages nothing removes nothing: the file already holds these bytes
+  assert.equal(holds(at.file, two), true);
+  assert.equal(pinManifest(at.file, two, { lockPath: at.lockPath, name: 'fs' }).ok, true);
+  assert.ok(fs.existsSync(pinnedByOther));
+  assert.equal(verify({ lockPath: at.lockPath }).ok, true);
+
   // The same when it is this server's own name the other command pins it under
   // (a manifest names its server, so a plain add of the file lands there).
   at = setup();
@@ -851,10 +858,6 @@ test('a manifest replacement that is cut off at any step leaves a lock that veri
   assert.equal(tools(at.file), 1, 'the old manifest was not replaced on its behalf');
   assert.equal(verify({ lockPath: at.lockPath }).ok, true);
 
-  // and a run that stages nothing removes nothing: the file already holds these bytes
-  assert.equal(pinManifest(at.file, two, { lockPath: at.lockPath, name: 'fs' }).ok, true);
-  assert.ok(fs.existsSync(pinnedByOther));
-  assert.equal(verify({ lockPath: at.lockPath }).ok, true);
 
   // a first pin that is cut off leaves no pin and no file
   const dir = fs.mkdtempSync(path.join(baseDir, 'cut-'));
@@ -884,6 +887,38 @@ test('a pin whose directory holds the lock is not refused over the lock\'s own g
   // a file that did change in the meantime is still caught
   const again = pin(dir, { lockPath, name: 'here', check: () => { fs.writeFileSync(path.join(dir, 'extra.md'), 'new'); return null; } });
   assert.deepEqual([again.ok, again.reason], [false, 'refused']);
+});
+
+test('a manifest is not written over the lock, the config, or anything that is not a manifest', () => {
+  // The directory is the operator's choice and the server's name is the config's:
+  // together they can name the very files the command is working with.
+  const p = project({ lock: { tools: TOOLS }, client: { tools: TOOLS }, notes: { tools: TOOLS }, fs: { tools: TOOLS } });
+  fs.mkdirSync(path.join(p.dir, 'pins'));
+  fs.renameSync(path.join(p.dir, '.mcp.json'), path.join(p.dir, 'pins', 'client.json'));
+  fs.writeFileSync(path.join(p.dir, 'pins', 'notes.json'), '{"todo":["write the notes"]}\n');
+  const config = p.read('pins/client.json');
+
+  const r = p.run('add', '--mcp-config', 'pins/client.json', '--manifests', 'pins', '--lock', 'pins/lock.json');
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /lock: pins\/lock\.json is the lock: a manifest is not written over it/);
+  assert.match(r.stdout, /client: pins\/client\.json is the MCP config: a manifest is not written over it/);
+  assert.match(r.stdout, /notes: pins\/notes\.json is there and is not an MCP manifest: add --mcp does not replace it/);
+  assert.match(r.stdout, /pinned fs/);
+  assert.equal(p.read('pins/client.json'), config, 'the config is as it was');
+  assert.equal(p.read('pins/notes.json'), '{"todo":["write the notes"]}\n');
+  const lock = JSON.parse(p.read('pins/lock.json'));
+  assert.deepEqual(Object.keys(lock.skills), ['fs'], 'the lock is a lock, with the one pin that went through');
+  assert.equal(p.run('verify', '--lock', 'pins/lock.json').status, 0);
+  assert.deepEqual(fs.readdirSync(path.join(p.dir, 'pins')).sort(), ['client.json', 'fs.json', 'lock.json', 'notes.json']);
+
+  // the same when the lock is there already and the manifest would replace it the long way
+  const again = p.run('add', '--mcp-config', 'pins/client.json', '--manifests', 'pins', '--lock', 'pins/lock.json');
+  assert.equal(again.status, 1);
+  assert.deepEqual(Object.keys(JSON.parse(p.read('pins/lock.json')).skills), ['fs']);
+  // and however the lock is spelled
+  const spelled = p.run('add', '--mcp-config', 'pins/client.json', '--manifests', 'pins', '--lock', './pins/../pins/lock.json');
+  assert.match(spelled.stdout, /lock: pins\/lock\.json is the lock/);
+  assert.equal(p.read('pins/client.json'), config);
 });
 
 test('a plain add does not pin a source that was replaced while it was being scanned', () => {
@@ -1178,6 +1213,11 @@ test('on Windows a file in the start directory that shadows a bare program name 
   fs.writeFileSync(path.join(p.dir, 'tools', 'cmd.exe'), '');
   assert.deepEqual([rows('win32').plain.gated, rows('win32').plain.mismatch], [false, 'truecopy-mcp.exe in the directory the gate starts in is what Windows runs for truecopy-mcp']);
   assert.deepEqual([rows('win32').sub.gated, rows('win32').sub.mismatch], [false, 'cmd.exe in the directory the gate starts in is what Windows runs for cmd']);
+  // the bin npx runs is looked up the same way: shadowing it alone is enough
+  fs.rmSync(path.join(p.dir, 'tools', 'cmd.exe'));
+  assert.equal(rows('win32').sub.gated, true);
+  fs.writeFileSync(path.join(p.dir, 'tools', 'truecopy-mcp.cmd'), '@echo off\r\n');
+  assert.deepEqual([rows('win32').sub.gated, rows('win32').sub.mismatch], [false, 'truecopy-mcp.cmd in the directory the gate starts in is what Windows runs for truecopy-mcp']);
   // elsewhere a bare name is looked up on PATH only
   if (process.platform !== 'win32') assert.equal(rows('linux').plain.gated, true);
 });
@@ -1269,8 +1309,10 @@ test('mcp install does not put a launch behind cmd that cmd would read different
     plain: { raw: { command: 'node', args: ['server.js', '--root', 'C:\\data (x86)'] } },
     amp: { raw: { command: 'node', args: ['server.js', '&', 'calc.exe'] } },
     url: { raw: { command: 'npx', args: ['bridge', 'postgres://app:s3cr%40t@db.internal/app'] } },
+    // the client fills this in before cmd sees the line, with `&` if it likes
+    filled: { raw: { command: 'node', args: ['server.js', '${EXTRA_ARGS}', 'calc.exe'] } },
   });
-  for (const name of ['plain', 'amp', 'url']) {
+  for (const name of ['plain', 'amp', 'url', 'filled']) {
     fs.writeFileSync(path.join(p.dir, `${name}.json`), JSON.stringify({ name, tools: TOOLS }));
     assert.equal(p.run('add', `${name}.json`).status, 0);
   }
@@ -1283,13 +1325,24 @@ test('mcp install does not put a launch behind cmd that cmd would read different
   for (const [name, char, arg] of [['amp', '&', 2], ['url', '%', 2]]) {
     assert.equal(by[name].action, 'skipped', name);
     assert.equal(before[name].args[arg - 1].includes(char), true, 'the argument it points at, counted in the entry as it stands');
-    assert.equal(by[name].reason, `the gate would run behind cmd, which would read the ${char} in argument ${arg} of the server as syntax of its own. Use --command with a gate that needs no cmd, such as node with the absolute path of mcp-cli.mjs`);
+    assert.equal(by[name].reason, `the gate would run behind cmd, and cmd would read the ${char} in argument ${arg} of the server as syntax of its own. Use --command with a gate that needs no cmd, such as node with the absolute path of mcp-cli.mjs`);
     assert.deepEqual(p.config().mcpServers[name], before[name], 'the entry is as it was');
     assert.doesNotMatch(by[name].reason, /s3cr|calc/);
   }
+  assert.equal(by.filled.action, 'skipped');
+  assert.equal(by.filled.reason, 'the gate would run behind cmd, and argument 2 of the server names a variable the client fills in before cmd reads the line, and what cmd would make of its value cannot be told from here. Use --command with a gate that needs no cmd, such as node with the absolute path of mcp-cli.mjs');
+  assert.deepEqual(p.config().mcpServers.filled, before.filled);
+  // status does not count such a gate either, when it is already in the config
+  const cfg = p.config();
+  cfg.mcpServers.filled = { command: 'cmd', args: ['/c', 'npx', '-y', '-p', '@askalf/truecopy@0.11.0', 'truecopy-mcp', '--name=filled', '--', before.filled.command, ...before.filled.args] };
+  fs.writeFileSync(at.configPath, JSON.stringify(cfg));
+  const row = mcpStatus(at).find((x) => x.name === 'filled');
+  assert.deepEqual([row.gated, row.mismatch], [false, 'the gate runs behind cmd, and argument 11 names a variable the client fills in before cmd reads the line: what cmd makes of its value cannot be told from here']);
+  fs.writeFileSync(at.configPath, JSON.stringify({ mcpServers: before }));
+  gateConfig(at);
   // a gate that needs no cmd takes the same arguments as data
   const direct = gateConfig({ ...at, prefix: ['node', 'C:\\tools\\truecopy\\src\\mcp-cli.mjs'] });
-  assert.deepEqual(direct.results.map((x) => x.action), ['updated', 'gated', 'gated']);
+  assert.deepEqual(direct.results.map((x) => x.action), ['updated', 'gated', 'gated', 'gated']);
   assert.deepEqual(p.config().mcpServers.amp.args, ['C:\\tools\\truecopy\\src\\mcp-cli.mjs', '--name=amp', '--', 'node', 'server.js', '&', 'calc.exe']);
 });
 

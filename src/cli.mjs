@@ -274,7 +274,7 @@ async function addLive({ sign, force }, opts) {
     try {
       // The manifest goes to disk only together with its pin, inside the lock
       // update, and replaces nothing but an MCP pin of this name (pinManifest).
-      const p = pinManifest(file, r.manifest, { lockPath, sign, force, name: r.name });
+      const p = pinManifest(file, r.manifest, { lockPath, sign, force, name: r.name, reserved: [{ path: mcpConfigPath(), what: 'the MCP config' }] });
       if (!p.ok) throw new Error(p.why || `not pinned: ${p.reason}`);
       out(`${mark.ok} pinned ${c(C.bold, p.name)} ${c(C.dim, p.hash.slice(0, 12))}${c(C.dim, ` · ${r.manifest.tools.length} tools · ${p.source || file}`)}${p.signed ? c(C.dim, ' · signed') : ''}`);
     } catch (e) { out(`${c(C.red, '✗')} ${r.name}: ${e.message}`); bad++; }

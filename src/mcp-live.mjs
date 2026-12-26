@@ -6,11 +6,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadSkill, manifestSkill, skillHash } from './skill.mjs';
 import { scanSkill, launchRisk } from './scan.mjs';
-import { readLock, updateLock, resolveLock, DEFAULT_LOCK, LEGACY_LOCK } from './lock.mjs';
+import { readLock, updateLock, guardPath, resolveLock, DEFAULT_LOCK, LEGACY_LOCK } from './lock.mjs';
 import { isSigningKeyName, SIGNING_KEY_ENV } from './sign.mjs';
 import { captureServer, buildManifest } from './snapshot.mjs';
 import {
-  readMcpConfig, writeMcpConfig, writeFileAtomic, resolveLaunch, expandVars, unwrapLaunch, wrapLaunch, isGatePrefix, gatePrefix, gateConcern, unknownLaunchField, newerThan, isAbsolutePath, launchesViaCmd, launchSha256,
+  readMcpConfig, writeMcpConfig, writeFileAtomic, resolveLaunch, expandVars, unwrapLaunch, wrapLaunch, isGatePrefix, gatePrefix, gateConcern, unknownLaunchField, VARIABLE as CMD_VARIABLE, newerThan, isAbsolutePath, launchesViaCmd, launchSha256,
   manifestFileName, DEFAULT_MCP_CONFIG, DEFAULT_MANIFEST_DIR,
 } from './mcp-config.mjs';
 import { partsOf, diffParts, verify, pinSkill } from './index.mjs';
@@ -156,6 +156,35 @@ export function pinConflict(lock, file, name) {
   return null;
 }
 
+// Where a path leads, for telling whether two are one file: the file itself
+// when it is there, else where it would be created.
+function leadsTo(p) {
+  const abs = under(process.cwd(), p);
+  try { return physical(abs); } catch { /* not there */ }
+  return whereIs(abs, { missingDirs: true })?.real ?? path.resolve(p);
+}
+function sameFile(a, b) {
+  const x = leadsTo(a), y = leadsTo(b);
+  if (process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y) return true;
+  try { return fileId(x) === fileId(y); } catch { return false; }
+}
+// Why a manifest must not be written at `file`, or null. Two things besides
+// another pin's source (pinConflict) are not a manifest's to replace:
+//  - a file this very operation runs on: the lock, its guard, the client
+//    config. A server named `lock` and `--manifests` pointing at the lock's
+//    directory would otherwise put a manifest where the lock is;
+//  - whatever is already there and is not an MCP manifest.
+function notReplaceable(file, reserved) {
+  for (const r of reserved) {
+    if (sameFile(file, r.path)) return `${file} is ${r.what}: a manifest is not written over it. Choose another directory with --manifests, or rename the server in the config`;
+  }
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); }
+  catch (e) { if (e && e.code === 'ENOENT') return null; return `${file} is there and cannot be read as a manifest (${e && e.code || 'error'}): add --mcp does not replace it`; }
+  try { if (manifestSkill(JSON.parse(raw), file)) return null; } catch { /* not JSON */ }
+  return `${file} is there and is not an MCP manifest: add --mcp does not replace it. Remove it, or choose another directory with --manifests`;
+}
+
 // Where the new bytes of a manifest wait while the old ones are still pinned.
 // `~` is a character no manifest file name has (manifestFileName), so this can
 // never be another server's manifest.
@@ -187,17 +216,21 @@ const STALE = Symbol('the file changed since it was looked at');
  *    while the lock is still held and only if no entry in it leads to that
  *    file, however the entry spells it.
  */
-export function pinManifest(file, manifest, { lockPath = resolveLock(), sign = false, force = false, name } = {}) {
-  // Looked for before anything else, so the common refusals cost nothing; the
-  // answers that count are the ones given again inside the lock update.
-  refuseSymlinks(file);
-  const early = readLock(lockPath);
-  const conflict = pinConflict(early, file, name);
-  if (conflict) return { ok: false, reason: 'refused', why: conflict };
+export function pinManifest(file, manifest, { lockPath = resolveLock(), sign = false, force = false, name, reserved = [] } = {}) {
   const body = JSON.stringify(manifest, null, 2) + '\n';
   const skillAt = (source) => manifestSkill(JSON.parse(body), source);
   const opts = { lockPath, sign, force, name };
   const staged = stagedPath(file, skillHash(skillAt(file)));
+  const kept = [{ path: lockPath, what: 'the lock' }, { path: guardPath(lockPath), what: 'the lock\'s guard' }, ...reserved];
+  // Everything that speaks against writing at `at`, asked of the lock as it is.
+  const refusal = (lock, at) => pinConflict(lock, at, name) || notReplaceable(at, kept);
+  // Looked for before anything else, so the common refusals cost nothing; the
+  // answers that count are the ones given again inside the lock update.
+  refuseSymlinks(file);
+  const early = readLock(lockPath);
+  // (The extra file is asked about only on the way that uses it.)
+  const conflict = refusal(early, file);
+  if (conflict) return { ok: false, reason: 'refused', why: conflict };
 
   // A pin that an earlier run left on the extra file is finished the long way
   // as well, so that file is taken care of by a run that pins it itself.
@@ -206,7 +239,7 @@ export function pinManifest(file, manifest, { lockPath = resolveLock(), sign = f
       ...opts,
       // Decided out here, checked in there: a file that got other bytes in the
       // meantime may be what a pin points at by now, and goes the long way.
-      check: (lock) => pinConflict(lock, file, name) || (holdsOther(file, body) ? STALE : null),
+      check: (lock) => refusal(lock, file) || (holdsOther(file, body) ? STALE : null),
       publish: () => {
         refuseSymlinks(file);
         if (fs.existsSync(file)) return null;
@@ -220,7 +253,7 @@ export function pinManifest(file, manifest, { lockPath = resolveLock(), sign = f
 
   const first = pinSkill(skillAt(staged), {
     ...opts,
-    check: (lock) => pinConflict(lock, file, name) || pinConflict(lock, staged, name),
+    check: (lock) => refusal(lock, file) || refusal(lock, staged),
     publish: () => {
       refuseSymlinks(staged);
       if (!holdsOther(staged, body) && fs.existsSync(staged)) return null;   // left by a run that was cut off
@@ -239,8 +272,9 @@ export function pinManifest(file, manifest, { lockPath = resolveLock(), sign = f
     // the path: what is in the lock stands, and the file is no longer this
     // run's to remove.
     if (!mine) return ctx.skip();
-    // The file was taken by another pin since: this pin stays where it is.
-    if (pinConflict(lock, file, name)) return ctx.skip();
+    // The file was taken by another pin since, or is no longer a manifest:
+    // this pin stays where it is.
+    if (refusal(lock, file)) return ctx.skip();
     refuseSymlinks(file);
     writeFileAtomic(file, body);
     entry.source = source = file;
@@ -635,7 +669,10 @@ export function gateConfig({ lockPath = resolveLock(), configPath = DEFAULT_MCP_
       // Named by its place in the entry as it stands, never quoted: it may hold a credential.
       const own = at - [next.command, ...next.args].indexOf('--') - 1;
       const where = own > 0 ? `argument ${own} of the server` : own === 0 ? 'the server\'s command' : 'the server\'s name or the lock path';
-      results.push({ name, action: 'skipped', reason: `the gate would run behind cmd, which would read the ${char} in ${where} as syntax of its own. Use --command with a gate that needs no cmd, such as node with the absolute path of mcp-cli.mjs` });
+      const why = char === CMD_VARIABLE
+        ? `${where} names a variable the client fills in before cmd reads the line, and what cmd would make of its value cannot be told from here`
+        : `cmd would read the ${char} in ${where} as syntax of its own`;
+      results.push({ name, action: 'skipped', reason: `the gate would run behind cmd, and ${why}. Use --command with a gate that needs no cmd, such as node with the absolute path of mcp-cli.mjs` });
       continue;
     }
     if (!same) { s.raw.command = next.command; s.raw.args = next.args; changed = true; }

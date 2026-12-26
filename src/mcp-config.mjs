@@ -77,7 +77,11 @@ export function gateConcern(gate, env = {}) {
   // First, because it is the one that changes which commands run at all. The
   // argument is named by its place and the character, never quoted: it may
   // hold a credential.
-  if (gate.cmdSyntax) return `the gate runs behind cmd, which reads the ${gate.cmdSyntax.char} in argument ${gate.cmdSyntax.at} as syntax of its own, so what runs is not the line the config lists`;
+  if (gate.cmdSyntax) {
+    return gate.cmdSyntax.char === VARIABLE
+      ? `the gate runs behind cmd, and argument ${gate.cmdSyntax.at} names a variable the client fills in before cmd reads the line: what cmd makes of its value cannot be told from here`
+      : `the gate runs behind cmd, which reads the ${gate.cmdSyntax.char} in argument ${gate.cmdSyntax.at} as syntax of its own, so what runs is not the line the config lists`;
+  }
   if (gate.version && !newerThan(gate.version, LAST_RELEASE_WITHOUT_INSTRUCTIONS_GATE)) {
     return `the gate is pinned to truecopy ${gate.version}, which passes a server's instructions through unread (releases after ${LAST_RELEASE_WITHOUT_INSTRUCTIONS_GATE} check them)`;
   }
@@ -134,7 +138,9 @@ function findGate(tokens, platform) {
       continue;
     }
     // npx runs a bin of the package by its name: not a path, not a file.
-    return pkg && /^(truecopy-mcp|canon-mcp)$/.test(a) ? { at: j, version: pkg.version, programs: [...lead, head] } : NONE;
+    // The bin is a program on the way too: npx runs it by name through a shell,
+    // which on Windows looks in the directory it starts in before the package.
+    return pkg && /^(truecopy-mcp|canon-mcp)$/.test(a) ? { at: j, version: pkg.version, programs: [...lead, head, a] } : NONE;
   }
   return NONE;
 }
@@ -189,13 +195,20 @@ export function unwrapLaunch(command, args = [], { platform = process.platform }
   // `mcp install` and `mcp uninstall` know how to handle.
   let cmdSyntax = null;
   if (programs.length && programs[0] === tokens[0] && at >= 2 && /^\/c$/i.test(tokens[1] ?? '')) {
-    const i = tokens.findIndex((t, n) => n >= 2 && CMD_SYNTAX.test(t));
-    if (i >= 0) { const ch = CMD_SYNTAX.exec(tokens[i])[0]; cmdSyntax = { at: i, char: ch === '\r' || ch === '\n' ? 'line break' : ch }; }
+    // A variable counts as much as the character it may turn into: the client
+    // fills `${UNSET:-&}` in first, and cmd reads what comes out.
+    const i = tokens.findIndex((t, n) => n >= 2 && (CMD_SYNTAX.test(t) || t.includes('${')));
+    if (i >= 0) {
+      const ch = (CMD_SYNTAX.exec(tokens[i]) || [VARIABLE])[0];
+      cmdSyntax = { at: i, char: ch === '\r' || ch === '\n' ? 'line break' : ch };
+    }
   }
   return { wrapped: true, command: tokens[sep + 1], args: tokens.slice(sep + 2), gate: { ...gate, version, programs, ...(cmdSyntax ? { cmdSyntax } : {}) } };
 }
 // Characters cmd acts on outside (and `%` also inside) quotes.
 const CMD_SYNTAX = /[%^&|<>"\r\n]/;
+/** What `gate.cmdSyntax.char` holds when the argument names a variable rather than a character. */
+export const VARIABLE = 'variable';
 
 // The fields of a stdio entry that are known, and known to leave the way the
 // process is started alone. Anything else is a field some client may read as

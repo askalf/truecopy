@@ -103,7 +103,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   stayed callable before. No later list brings one back.
 - **`add --mcp` writes manifests only where it says.** It refuses a symlink on
   the manifest's path, a file another pin names as its source (however that
-  source is spelled) and a pinned skill's directory, and creates its temporary
+  source is spelled), a pinned skill's directory, the lock, the MCP config and
+  any existing file that is not an MCP manifest, and creates its temporary
   files exclusively. A manifest is written only inside a lock update, so a pin
   that fails leaves the previous manifest untouched and no other command can
   pin bytes that were only provisional. Bytes a pin points at are never

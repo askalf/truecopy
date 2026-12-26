@@ -58,7 +58,7 @@ test('wrapLaunch puts the gate in front, and unwrapLaunch reads the server launc
   const w = wrapLaunch({ name: 'fs', command: 'npx', args: ['-y', 'srv', '/work'], prefix: gatePrefix('1.2.3'), strict: true, lock: 'ci/truecopy.lock' });
   assert.deepEqual(w, { command: 'npx', args: ['-y', '-p', '@askalf/truecopy@1.2.3', 'truecopy-mcp', '--name=fs', '--strict', '--lock=ci/truecopy.lock', '--', 'npx', '-y', 'srv', '/work'] });
   assert.deepEqual(unwrapLaunch(w.command, w.args), {
-    wrapped: true, command: 'npx', args: ['-y', 'srv', '/work'], gate: { name: 'fs', lock: 'ci/truecopy.lock', strict: true, version: '1.2.3', programs: ['npx'] },
+    wrapped: true, command: 'npx', args: ['-y', 'srv', '/work'], gate: { name: 'fs', lock: 'ci/truecopy.lock', strict: true, version: '1.2.3', programs: ['npx', 'truecopy-mcp'] },
   });
 });
 
@@ -367,8 +367,9 @@ test('unwrapLaunch names every program on the way to the gate', () => {
   assert.deepEqual(programs('/usr/local/bin/truecopy-mcp'), ['/usr/local/bin/truecopy-mcp']);
   assert.deepEqual(programs('node', '/opt/truecopy/src/mcp-cli.mjs'), ['node', '/opt/truecopy/src/mcp-cli.mjs']);
   assert.deepEqual(programs('/usr/bin/node', '/proc/self/cwd/mcp-cli.mjs'), ['/usr/bin/node', '/proc/self/cwd/mcp-cli.mjs']);
-  assert.deepEqual(programs('npx', '-y', '-p', '@askalf/truecopy@1.0.0', 'truecopy-mcp'), ['npx']);
-  assert.deepEqual(programs('cmd', '/c', 'npx', '-y', '-p', '@askalf/truecopy', 'truecopy-mcp'), ['cmd', 'npx']);
+  // the bin npx runs by name is a program on the way as well
+  assert.deepEqual(programs('npx', '-y', '-p', '@askalf/truecopy@1.0.0', 'truecopy-mcp'), ['npx', 'truecopy-mcp']);
+  assert.deepEqual(programs('cmd', '/c', 'npx', '-y', '-p', '@askalf/truecopy', 'canon-mcp'), ['cmd', 'npx', 'canon-mcp']);
 });
 
 test('a config is replaced at the file it was read from, however the path is spelled', { skip: process.platform === 'win32' }, () => {
@@ -419,6 +420,18 @@ test('behind cmd, a token cmd reads as its own syntax is a concern', () => {
     assert.deepEqual(r.gate.cmdSyntax, { at, char });
     assert.equal(['cmd', ...lead, ...rest][at].includes(char === 'line break' ? '\n' : char), true, 'the argument it points at');
     assert.equal(gateConcern(r.gate), `the gate runs behind cmd, which reads the ${char} in argument ${at} as syntax of its own, so what runs is not the line the config lists`);
+  }
+  // A variable the client fills in is judged as what it may turn into: with
+  // UNSET unset, `${UNSET:-&}` reaches cmd as `&`.
+  assert.deepEqual(read('--name=fs', '--', 'node', '${UNSET:-&}', 'calc.exe').gate.cmdSyntax, { at: 10, char: '&' }, 'the character itself, when the default spells it out');
+  for (const [at, ...rest] of [
+    [10, '--name=fs', '--', 'node', '${EXTRA_ARGS}', 'calc.exe'],
+    [9, '--name=fs', '--', '${SERVER_BIN}'],
+    [7, '--name=${NAME:-fs}', '--', 'node', 'server.js'],
+  ]) {
+    const r = read(...rest);
+    assert.deepEqual(r.gate.cmdSyntax, { at, char: 'variable' });
+    assert.equal(gateConcern(r.gate), `the gate runs behind cmd, and argument ${at} names a variable the client fills in before cmd reads the line: what cmd makes of its value cannot be told from here`);
   }
   // the argument itself is never quoted: it can hold a credential
   const secret = read('--name=db', '--', 'npx', 'bridge', 'postgres://app:s3cr%40t@db.internal/app');
