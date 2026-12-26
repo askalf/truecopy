@@ -1508,6 +1508,29 @@ test('no command starts a server while the signing key is in the environment', (
   assert.ok(p.started('fs'));
 });
 
+test('the runtime gate starts no server while the signing key is in its environment', () => {
+  // The gate runs the server it is there to distrust. With the key in the
+  // environment the client handed it, that server could read it from the gate.
+  const p = project({ fs: { tools: TOOLS } });
+  const own = p.config().mcpServers.fs;
+  const gate = (env) => spawnSync(process.execPath, [REAL_GATE, '--name=fs', '--', own.command, ...own.args],
+    { cwd: p.dir, encoding: 'utf8', input: '', env: { ...process.env, ...env } });
+  for (const name of ['CANON_SIGNING_KEY', 'Canon_Signing_Key']) {
+    const r = gate({ [name]: 'the-private-key' });
+    assert.equal(r.status, 2, name);
+    assert.equal(r.stderr, '[truecopy] CANON_SIGNING_KEY is set in this environment, and a server started from here could read it there, whatever is taken out of its own: the server was not started. Start the MCP client without the key in its environment\n', name);
+    assert.equal(r.stdout, '', name);
+    assert.ok(!p.started('fs'), name);
+  }
+  // an empty value is no key, and without one the gate runs the server as before
+  const r = gate({ CANON_SIGNING_KEY: '' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(p.started('fs'));
+  // the standalone server starts nothing, so the key is not in its way
+  const alone = spawnSync(process.execPath, [REAL_GATE], { cwd: p.dir, encoding: 'utf8', input: '', env: { ...process.env, CANON_SIGNING_KEY: 'the-private-key' } });
+  assert.equal(alone.status, 0, alone.stderr);
+});
+
 test('a config cannot ask for the signing key: ${CANON_SIGNING_KEY} is an error', () => {
   const p = project({ fs: { tools: TOOLS } });
   const cfg = p.config();

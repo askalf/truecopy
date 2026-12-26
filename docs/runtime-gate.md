@@ -12,6 +12,8 @@ A silently-added, drifted, or poisoned tool is stripped from `tools/list` (the a
 
 The `instructions` a server returns from `initialize` are held to the pin the same way: a client shows them to the model next to the tool descriptions. Instructions that changed, that the pin does not hold, or that scan poisoned are removed from the reply; the session still starts. Under `--strict` that also blocks every tool.
 
+The gate does not start its server while `CANON_SIGNING_KEY` is in its environment: it says so on stderr and exits 2. The server behind it runs as the same user and could read the key from the gate's own environment, so start the MCP client without the key. `truecopy-mcp` with no server behind it starts nothing and is not affected.
+
 You do not have to write that command line for each server. `truecopy add --mcp` captures and pins every server in your MCP config, and `truecopy mcp install` rewrites the config so each one launches through the gate: [Gate MCP servers](mcp.md).
 
 > **Windows / Git Bash:** MSYS auto-rewrites an argument that looks like a Unix absolute path before `truecopy` (a native node process) sees it — a bare `--lock /etc/truecopy.lock`, a scan source like `/srv/skill.json`, or the wrapped server's `/workspace` path can arrive mangled (e.g. prefixed with `C:/Program Files/Git/…`), so the lock isn't found or the wrong path is scanned. Prefix the run with `MSYS_NO_PATHCONV=1` and use drive-letter paths (`C:/…`), or run truecopy from PowerShell/cmd. Not a truecopy bug — the arg is rewritten before truecopy reads it.

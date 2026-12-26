@@ -12,7 +12,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import readline from 'node:readline';
 import path from 'node:path';
-import { isSigningKeyName, signingKeyInEnv, SIGNING_KEY_ENV } from './sign.mjs';
+import { isSigningKeyName, signingKeyInEnv, KEY_WITHIN_REACH_WHY } from './sign.mjs';
 
 export const CAPTURE_PROTOCOL = '2025-06-18';
 export const DEFAULT_CAPTURE_TIMEOUT_MS = 60_000;   // room for a cold `npx` fetch of the server
@@ -21,15 +21,10 @@ const MAX_PAGES = 200;
 const STOP_GRACE_MS = 2000;                         // how long a server gets to exit by itself once its stdin closes
 const POSIX = process.platform !== 'win32';
 
-// Why no server is started from a process that has the signing key in its
-// environment. A server is somebody else's code running as the same user, and
-// a process can read the environment of the one that started it
-// (`/proc/<pid>/environ`, and its like elsewhere). Taking the variable out of
-// what the server is handed, as serverEnv does, hides it from a server that
-// only looks at its own. So the key and a server never share a run: capture
-// without it, and sign the written manifest in a run that starts nothing.
-export const KEY_WITHIN_REACH = `${SIGNING_KEY_ENV} is set in this environment, and a server started from here could read it there, whatever is taken out of its own: `
-  + 'run this without the key, then sign in a run that starts no server (truecopy add <manifest> --sign)';
+// What a capture says when it is asked to start a server with the signing key
+// in this process's environment (sign.mjs has the reason): capture without the
+// key, and sign the written manifest in a run that starts nothing.
+export const KEY_WITHIN_REACH = `${KEY_WITHIN_REACH_WHY}: run this without the key, then sign in a run that starts no server (truecopy add <manifest> --sign)`;
 
 // The environment a server starts in: this process's, plus the config's `env`,
 // minus the signing key, whoever put it there. captureServer does not start a

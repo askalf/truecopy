@@ -54,7 +54,7 @@ A snapshot has no config entry behind it, so it pins no launch. The gate enforce
 
 `${VAR}`, `${VAR:-default}` and `${env:VAR}` are expanded from the environment truecopy runs in, and `${workspaceFolder}` is the directory it runs in. A variable the config needs and the environment lacks is an error for that server, and the server is not started. That includes `${input:...}`, which VS Code asks the person for: truecopy has nobody to ask.
 
-The signing key and a server never share a run. A server is somebody else's code running as the same user, and a process can read the environment of the one that started it, so leaving `CANON_SIGNING_KEY` out of what the server is handed would not keep it from the key. While the variable is set, `scan --mcp`, `add --mcp`, `verify --mcp` and `snapshot` stop with exit 2 before a config is read. In CI, capture in a step that has no key and sign the manifests it wrote in a step that starts nothing:
+The signing key and a server never share a run. A server is somebody else's code running as the same user, and a process can read the environment of the one that started it, so leaving `CANON_SIGNING_KEY` out of what the server is handed would not keep it from the key. While the variable is set, `scan --mcp`, `add --mcp`, `verify --mcp` and `snapshot` stop with exit 2 before a config is read, and the gate (`truecopy-mcp`) exits 2 without starting its server. In CI, capture in a step that has no key and sign the manifests it wrote in a step that starts nothing:
 
 ```yaml
 - run: npx -y @askalf/truecopy add --mcp

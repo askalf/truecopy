@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { gateTools, gateInstructions, toolHash } from './gate.mjs';
 import { readLock, resolveLock } from './lock.mjs';
+import { signingKeyInEnv, KEY_WITHIN_REACH_WHY } from './sign.mjs';
 
 const blockReply = (id, name) =>
   JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `⛔ canon blocked an un-vetted / drifted tool: ${name}` }], isError: true } });
@@ -148,6 +149,12 @@ export function pickEntry(lock, name) {
 /** Spawn the downstream server and wire the two gated streams together. */
 export function runGate({ command, args = [], lockPath = resolveLock(), name = null, strict = false, onWarn } = {}) {
   const warn = onWarn || ((m) => process.stderr.write('[truecopy] ' + m + '\n'));
+  // Before anything else: the gate is about to start the server it does not
+  // trust, and that server could read the key from this process's environment.
+  if (signingKeyInEnv()) {
+    warn(`${KEY_WITHIN_REACH_WHY}: the server was not started. Start the MCP client without the key in its environment`);
+    process.exit(2);
+  }
   const entry = pickEntry(readLock(lockPath), name);
   if (!entry) warn(`no pinned ${name ? '"' + name + '" ' : ''}MCP entry in ${lockPath} — every tool will be treated as unvetted (canon add it first)`);
   const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'inherit'] });

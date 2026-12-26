@@ -99,8 +99,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 - **No server is started while the signing key is in the environment.** A
   server runs as the same user and can read the environment of the process
   that started it, so with `CANON_SIGNING_KEY` set, `scan --mcp`, `add --mcp`,
-  `verify --mcp` and `snapshot` stop before starting anything. Capture without
-  the key, then sign the written manifests in a run that starts no server
+  `verify --mcp` and `snapshot` stop before starting anything, and the runtime
+  gate (`truecopy-mcp`) exits 2 without starting its server: start the MCP
+  client without the key. Capture without the key, then sign the written
+  manifests in a run that starts no server
   (`truecopy add .truecopy/mcp/*.json --sign`). A config's `env` cannot set the
   variable, `${CANON_SIGNING_KEY}` in a config is an error, and the program
   that stops a server on Windows is the system's own `taskkill.exe`, not one
