@@ -168,9 +168,10 @@ test('captureServer does not leave a server running, even one that ignores a pol
   const stubborn = path.join(baseDir, 'stubborn.pid');
   await capture({ tools: TOOLS, pidFile: stubborn, stubborn: true });
   assert.equal(alive(pid(stubborn)), false, 'a stubborn server is killed, not left behind');
-  // and after a failed capture too
+  // and after a failed capture too. The server has to write its pid file before
+  // the time limit stops it, and on a busy machine that can take over 400ms.
   const silent = path.join(baseDir, 'silent.pid');
-  await assert.rejects(capture({ silent: true, stubborn: true, pidFile: silent }, { timeoutMs: 400 }), /within 400ms/);
+  await assert.rejects(capture({ silent: true, stubborn: true, pidFile: silent }, { timeoutMs: 5000 }), /within 5s/);
   assert.equal(alive(pid(silent)), false);
 });
 
