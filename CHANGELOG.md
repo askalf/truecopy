@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- The container image installs truecopy 0.12.0.
+
 ## [0.12.0] - 2027-01-02
 
 ### Security
