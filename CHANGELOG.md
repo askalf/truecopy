@@ -6,6 +6,38 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-02
+
+### Security
+- **Detection engine: redstamp 0.7.5 to 0.10.3.** On the old engine, `scan`,
+  `add`, `verify` and the gate could pass an instruction as clean when some
+  whitespace characters other than a plain space, or characters a person does
+  not see, stood between its words, in a tool description, a server's
+  `instructions` or a skill file. The new one also reads past a character of the
+  second kind inside a word. Run `truecopy verify` after upgrading, and
+  `truecopy verify --mcp` for pinned servers.
+
+### Fixed
+- Messages from `guard`, `hook`, `trust`, the keychain and the MCP gate, and
+  the usage line of `remove`, said `canon`, the tool's old name. They say
+  `truecopy`. The `canon` commands, `canon.lock`, `canon.trust`, the
+  `CANON_*` variables and the stored keychain entry are unchanged.
+- The README quick start scanned a file a new user does not have. It now
+  downloads a sample manifest first.
+
+### Changed
+- **Verdicts can change on upgrade, with no change to your files.** A pin that
+  was clean can now be `poisoned`, and the gate then drops that tool. The
+  newer engine also:
+  - counts a sensitive path written after `./` or `../` when a tool's
+    definition says to send it to a URL;
+  - rates more launch commands as needing review or as blocked: more ways of
+    destroying backups and system files, of moving credentials off the machine,
+    cloud resource deletion, privileged containers, and heredocs that execute.
+    `scan` flags these and live capture does not start a blocked one;
+  - no longer flags "set aside" joined to "instructions" across a comma or
+    list item.
+
 ## [0.11.0] - 2026-12-26
 
 truecopy now takes an MCP server from the client config to an enforced pin:

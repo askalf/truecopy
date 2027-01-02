@@ -66,7 +66,7 @@ export function keychainSet(value) {
   // with `-w` and no inline value: that reads /dev/tty, not stdin, and silently stores the
   // wrong secret (caught by the macOS CI added in this change).
   if (process.platform === 'darwin') { run('security', ['add-generic-password', '-a', ACCOUNT, '-s', SERVICE, '-w', value, '-U']); return; }
-  if (process.platform === 'linux') { run('secret-tool', ['store', '--label=canon signing key', 'service', SERVICE, 'account', ACCOUNT], value); return; }
+  if (process.platform === 'linux') { run('secret-tool', ['store', '--label=truecopy signing key', 'service', SERVICE, 'account', ACCOUNT], value); return; }
   if (process.platform === 'win32') {
     const ps = `Add-Type -AssemblyName System.Security; $p=[Text.Encoding]::UTF8.GetBytes([Console]::In.ReadToEnd()); $b=[Security.Cryptography.ProtectedData]::Protect($p,$null,'CurrentUser'); [Console]::Out.Write([Convert]::ToBase64String($b))`;
     const enc = run('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], value).trim();
@@ -74,7 +74,7 @@ export function keychainSet(value) {
     fs.writeFileSync(blobFile(), enc, { mode: 0o600 });
     return;
   }
-  throw new Error('canon: no OS keychain available on this platform');
+  throw new Error('truecopy: no OS keychain available on this platform');
 }
 
 export const keychainKind = () =>

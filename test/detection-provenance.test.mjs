@@ -59,7 +59,7 @@ test('verify: pinned clean, flagged now, SAME bytes → still poisoned (exit pat
   assert.match(r.currentDetection.version, /^\d+\.\d+\.\d+/);
   const run = cli(['verify', '--lock', lock]);
   assert.equal(run.status, 1, 'verify still exits 1');
-  assert.match(run.stdout, /same bytes — flagged by newer detection \(redstamp /);
+  assert.match(run.stdout, /same bytes; flagged by newer detection \(redstamp /);
 });
 
 test('verify: an old lock entry with no detection field behaves exactly as today — bare poisoned, no explainer', () => {

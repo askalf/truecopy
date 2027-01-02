@@ -38,8 +38,11 @@ That picture is a recording, not a mock-up. [`scripts/readme/terminal.mjs`](scri
 ```bash
 npm i -g @askalf/truecopy                  # Node 20 or newer
 
-truecopy scan ./mcp-server.json            # poison-scan it before you trust it
-truecopy add  ./mcp-server.json --sign     # pin the vetted bytes into truecopy.lock, signed
+# a sample MCP manifest to try it on; use your server's manifest in its place
+curl -fsSLO https://raw.githubusercontent.com/askalf/truecopy/master/demo/clean-mcp.json
+
+truecopy scan ./clean-mcp.json             # poison-scan it before you trust it
+truecopy add  ./clean-mcp.json --sign      # pin the vetted bytes into truecopy.lock, signed
 truecopy verify                            # re-check every pin; exit 1 on drift or poison
 ```
 
