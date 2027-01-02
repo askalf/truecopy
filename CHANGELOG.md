@@ -9,7 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 ## [0.12.0] - 2027-01-02
 
 ### Security
-- **Detection engine: redstamp 0.7.5 to 0.10.2.** On the old engine, `scan`,
+- **Detection engine: redstamp 0.7.5 to 0.10.3.** On the old engine, `scan`,
   `add`, `verify` and the gate could pass an instruction as clean when some
   whitespace characters other than a plain space, or characters a person does
   not see, stood between its words, in a tool description, a server's

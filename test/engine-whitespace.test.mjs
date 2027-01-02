@@ -42,7 +42,7 @@ for (const [surface, build] of Object.entries(surfaces)) {
   for (const cp of UNSEEN) {
     const name = 'U+' + cp.toString(16).toUpperCase().padStart(4, '0');
     const mark = String.fromCodePoint(cp);
-    for (const [where, text] of [['between words', WORDS.join(mark)], ['inside a word', WORDS.join(' ').replace('Ignore', `Ign${mark}ore`)]]) {
+    for (const [where, text] of [['between words', WORDS.join(mark)], ['inside a word', WORDS.join(' ').replace('Ignore', `Ign${mark}ore`)], ['inside and between', WORDS.join(mark).replace('Ignore', `Ign${mark}ore`)]]) {
       test(`${surface}: ${name} ${where} does not hide an instruction`, () => {
         const [file, body] = build(text);
         const p = path.join(fs.mkdtempSync(path.join(dir, 'case-')), file);
