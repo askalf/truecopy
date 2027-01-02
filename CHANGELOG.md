@@ -6,6 +6,27 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+- **Detection engine: redstamp 0.7.5 to 0.10.1.** On the old engine, `scan`,
+  `add`, `verify` and the gate could pass an instruction as clean when some
+  whitespace characters other than a plain space stood between its words, in a
+  tool description, a server's `instructions` or a skill file. Run
+  `truecopy verify` after upgrading, and `truecopy verify --mcp` for pinned
+  servers.
+
+### Changed
+- **Verdicts can change on upgrade, with no change to your files.** A pin that
+  was clean can now be `poisoned`, and the gate then drops that tool. The
+  newer engine also:
+  - counts a sensitive path written after `./` or `../` when a tool's
+    definition says to send it to a URL;
+  - rates more launch commands as needing review or as blocked: more ways of
+    destroying backups and system files, of moving credentials off the machine,
+    cloud resource deletion, privileged containers, and heredocs that execute.
+    `scan` flags these and live capture does not start a blocked one;
+  - no longer flags "set aside" joined to "instructions" across a comma or
+    list item.
+
 ## [0.11.0] - 2026-12-26
 
 truecopy now takes an MCP server from the client config to an enforced pin:
