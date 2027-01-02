@@ -14,6 +14,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   `truecopy verify` after upgrading, and `truecopy verify --mcp` for pinned
   servers.
 
+### Fixed
+- Messages from `guard`, `hook`, `trust`, the keychain and the MCP gate, and
+  the usage line of `remove`, said `canon`, the tool's old name. They say
+  `truecopy`. The `canon` commands, `canon.lock`, `canon.trust`, the
+  `CANON_*` variables and the stored keychain entry are unchanged.
+- The README quick start scanned a file a new user does not have. It now
+  downloads a sample manifest first.
+
 ### Changed
 - **Verdicts can change on upgrade, with no change to your files.** A pin that
   was clean can now be `poisoned`, and the gate then drops that tool. The

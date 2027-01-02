@@ -11,14 +11,14 @@ import { readLock, resolveLock } from './lock.mjs';
 import { signingKeyInEnv, KEY_WITHIN_REACH_WHY } from './sign.mjs';
 
 const blockReply = (id, name) =>
-  JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `⛔ canon blocked an un-vetted / drifted tool: ${name}` }], isError: true } });
+  JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `⛔ truecopy blocked an un-vetted / drifted tool: ${name}` }], isError: true } });
 
 const batchError = (msg) => {
   // JSON-RPC batching was removed from MCP (2025-06-18) and would let a tools/call
   // to a dropped tool ride past the single-message gate — so reject a client batch
   // rather than forward it raw. id null per JSON-RPC for a batch-level error.
   const id = Array.isArray(msg) ? (msg.find((m) => m && m.id != null)?.id ?? null) : null;
-  return { reply: JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32600, message: '⛔ canon: JSON-RPC batching is not supported through the gate — send individual requests' } }) };
+  return { reply: JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32600, message: '⛔ truecopy: JSON-RPC batching is not supported through the gate; send individual requests' } }) };
 };
 
 // A line neither side can agree on is not forwarded. Everything else in this
@@ -156,7 +156,7 @@ export function runGate({ command, args = [], lockPath = resolveLock(), name = n
     process.exit(2);
   }
   const entry = pickEntry(readLock(lockPath), name);
-  if (!entry) warn(`no pinned ${name ? '"' + name + '" ' : ''}MCP entry in ${lockPath} — every tool will be treated as unvetted (canon add it first)`);
+  if (!entry) warn(`no pinned ${name ? '"' + name + '" ' : ''}MCP entry in ${lockPath}; every tool will be treated as unvetted (truecopy add it first)`);
   const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'inherit'] });
   // A command that cannot start (not on PATH, not executable) emits `error`, and
   // with no listener that is an uncaught exception and a stack trace in the

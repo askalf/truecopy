@@ -359,13 +359,13 @@ async function runVerify() {
     out(`${mark[r.status] || '?'} ${c(C.bold, r.name)}  ${r.status}${sig}${acc}`);
     if (r.status === 'drifted') out(c(C.dim, `      ${summary(r)}`));
     if (r.lockEdited) out(c(C.dim, '      the manifest is the pinned one, but the part hashes in the lock are not its own: the lock was edited after the pin. Pin it again to repair the lock'));
-    if (r.status === 'untrusted') out(c(C.dim, `      key ${r.keyId} not trusted — canon trust add <pubkey> --name <publisher>`));
-    if (r.requiredSignature) out(c(C.dim, `      --require-signed: no trusted signature — sign it (canon add --sign) and trust the key`));
+    if (r.status === 'untrusted') out(c(C.dim, `      key ${r.keyId} not trusted; truecopy trust add <pubkey> --name <publisher>`));
+    if (r.requiredSignature) out(c(C.dim, `      --require-signed: no trusted signature; sign it (truecopy add --sign) and trust the key`));
     if (r.status === 'poisoned') {
       r.findings.forEach((f) => out(findingLine(f)));
       // the single most confusing verify outcome, disambiguated: the bytes did not
       // move — the detection did. Still fails closed; a human must re-accept.
-      if (r.detectionChanged) out(c(C.dim, `      same bytes — flagged by newer detection (${r.pinnedDetection.engine} ${r.pinnedDetection.version} → ${r.currentDetection?.version || 'unknown'}); review, then re-accept with: canon add --force ${r.source}`));
+      if (r.detectionChanged) out(c(C.dim, `      same bytes; flagged by newer detection (${r.pinnedDetection.engine} ${r.pinnedDetection.version} → ${r.currentDetection?.version || 'unknown'}); review, then re-accept with: truecopy add --force ${r.source}`));
     }
   }
   out(ok ? c(C.grn, `\nall ${results.length} pinned skills verified`) : c(C.red, `\n${results.filter((r) => r.status !== 'ok').length}/${results.length} FAILED — review above`));
@@ -526,7 +526,7 @@ function runList() {
 // keys matched exactly (no disk access), so removing an already-uninstalled skill
 // works. Idempotent — a missing name is a notice, not a failure — so CI can call it.
 function runRemove() {
-  if (!sources.length) { out(`usage: canon remove <name...> [--lock <file>]`); return 2; }
+  if (!sources.length) { out(`usage: truecopy remove <name...> [--lock <file>]`); return 2; }
   for (const name of sources) {
     const n = unpin(name, { lockPath });
     out(n ? `${mark.ok} removed ${c(C.bold, name)}` : c(C.dim, `no matching entry: ${name}`));
@@ -590,16 +590,16 @@ function runCheckManifest() {
 }
 
 function runGuard() {
-  if (!post.length) { out('usage: canon guard [--lock <file>] -- <command...>'); return 2; }
+  if (!post.length) { out('usage: truecopy guard [--lock <file>] -- <command...>'); return 2; }
   const { ok, results, error } = verify({ lockPath, trustPath: optTrust(), requireSigned: !!opt('--require-signed', false) });
-  if (error) { out(`${c(C.red, '⛔ canon: refusing to launch —')} ${error}`); return 1; }
+  if (error) { out(`${c(C.red, '⛔ truecopy: refusing to launch:')} ${error}`); return 1; }
   if (!ok) {
     const bad = results.filter((r) => r.status !== 'ok');
-    out(`${c(C.red, '⛔ canon: refusing to launch —')} ${bad.length} of ${results.length} skill(s) failed:`);
+    out(`${c(C.red, '⛔ truecopy: refusing to launch:')} ${bad.length} of ${results.length} skill(s) failed:`);
     bad.forEach((r) => out(`   ${mark[r.status] || '?'} ${c(C.bold, r.name)}: ${r.status}`));
     return 1;
   }
-  out(c(C.dim, `canon: ${results.length} pinned skill(s) verified — launching`));
+  out(c(C.dim, `truecopy: ${results.length} pinned skill(s) verified; launching`));
   const res = spawnSync(post[0], post.slice(1), { stdio: 'inherit' });
   return res.status ?? (res.error ? 127 : 0);
 }
@@ -610,7 +610,7 @@ function runKey() {
   if (opt('--json', false)) { out(JSON.stringify({ id, publicKey: publicKey.trim() })); return 0; }
   out(`${c(C.bold, 'key id')}  ${id}`);
   out(publicKey.trim());
-  out(c(C.dim, `\nShare this key; whoever trusts you runs:  canon trust add <this-key-file> --name <you>`));
+  out(c(C.dim, `\nShare this key; whoever trusts you runs:  truecopy trust add <this-key-file> --name <you>`));
   return 0;
 }
 
@@ -630,7 +630,7 @@ function runTrust() {
     return 0;
   }
   if (action === 'add') {
-    if (!sources[1]) { out('usage: canon trust add <publicKeyFile> --name <label> [--repo]'); return 2; }
+    if (!sources[1]) { out('usage: truecopy trust add <publicKeyFile> --name <label> [--repo]'); return 2; }
     let pub;
     try { pub = readKeyArg(sources[1]); } catch (e) { out(`${c(C.red, '✗')} ${e.message}`); return 1; }
     try {
@@ -641,7 +641,7 @@ function runTrust() {
     } catch (e) { out(`${c(C.red, '✗')} ${e.message}`); return 1; }
   }
   if (action === 'remove' || action === 'rm') {
-    if (!sources[1]) { out('usage: canon trust remove <keyId> [--all]'); return 2; }
+    if (!sources[1]) { out('usage: truecopy trust remove <keyId> [--all]'); return 2; }
     let n;
     // A too-short or ambiguous prefix is refused, not guessed at — removing the
     // wrong trusted key is as bad as keeping one you meant to drop.
@@ -650,7 +650,7 @@ function runTrust() {
     out(n ? `${mark.ok} removed ${n} key(s)` : c(C.dim, 'no matching key'));
     return 0;
   }
-  out(`canon trust: unknown action '${action}' (add | list | remove)`);
+  out(`truecopy trust: unknown action '${action}' (add | list | remove)`);
   return 2;
 }
 
@@ -670,7 +670,7 @@ function runTrust() {
 //   no lock / hook error   allow     BLOCK     (a crashed gate must not be a bypass in strict)
 function runHookClaude() {
   const strict = !!opt('--strict', false);
-  const deny = (msg) => { process.stderr.write(`canon: ${msg}\n`); return 2; };
+  const deny = (msg) => { process.stderr.write(`truecopy: ${msg}\n`); return 2; };
   try {
     let payload = null, parsed = true;
     try { payload = JSON.parse(fs.readFileSync(0, 'utf8')); } catch { parsed = false; }
@@ -698,7 +698,7 @@ function runHookClaude() {
     try { lock = readLock(lp, { mustExist: true }); }
     catch (e) { return deny(`refusing skill '${name}' — ${e.message}`); } // corrupt lock fails CLOSED, both modes
     const entry = lock.skills[name];
-    if (!entry) return strict ? deny(`skill '${name}' is not pinned in ${lp} — vet it first: canon add .claude/skills/${name}`) : 0;
+    if (!entry) return strict ? deny(`skill '${name}' is not pinned in ${lp}; vet it first: truecopy add .claude/skills/${name}`) : 0;
 
     const dir = resolveClaudeSkill(name, { projectDir });
     if (!dir) return deny(`skill '${name}' is pinned but not found under .claude/skills — can't verify what will run`);
@@ -721,7 +721,7 @@ function runHookClaude() {
     if (loaded.error) return unverifiable(loaded.error);
     const hashed = attempt(() => skillHash(loaded.value));
     if (hashed.error) return unverifiable(hashed.error);
-    if (hashed.value !== entry.hash) return deny(`skill '${name}' DRIFTED since it was pinned — review with: canon diff ${dir.replace(/\\/g, '/')}`);
+    if (hashed.value !== entry.hash) return deny(`skill '${name}' DRIFTED since it was pinned; review with: truecopy diff ${dir.replace(/\\/g, '/')}`);
     const scanned = attempt(() => scanSkill(loaded.value));
     if (scanned.error) return unverifiable(scanned.error);
     const s = scanned.value;
@@ -772,7 +772,7 @@ function runHookInstall() {
 
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, JSON.stringify(settings, null, 2) + '\n');
-  out(`${mark.ok} ${action} the canon Skill gate in ${target}${strict ? ` ${c(C.yel, '(strict)')}` : ''}`);
+  out(`${mark.ok} ${action} the truecopy Skill gate in ${target}${strict ? ` ${c(C.yel, '(strict)')}` : ''}`);
   out(c(C.dim, `   command: ${command}`));
   out(c(C.dim, '   already-running Claude Code sessions snapshot hooks at start — restart them to pick this up'));
   if (typeof explicit !== 'string' && !opt('--user', false)) out(c(C.dim, `   commit ${target} together with ${lockPath} and this repo's gate travels with it`));
@@ -783,7 +783,7 @@ function runHook() {
   const sub = sources[0] || '';
   if (sub === 'claude') return runHookClaude();
   if (sub === 'install') return runHookInstall();
-  out('usage: canon hook claude [--lock <file>] [--strict]   ·   canon hook install [--strict] [--user] [--settings <file>] [--command <cmd>]');
+  out('usage: truecopy hook claude [--lock <file>] [--strict]   ·   truecopy hook install [--strict] [--user] [--settings <file>] [--command <cmd>]');
   return 2;
 }
 
@@ -795,7 +795,7 @@ if (!cmd || cmd === '-h' || cmd === '--help' || !table[cmd]) { usage(); process.
 // directly. `await` takes both, and the exit code stays the whole contract.
 let exitCode;
 try { exitCode = await table[cmd](); }
-catch (e) { process.stderr.write(`canon: ${e && e.message || e}\n`); exitCode = 1; }
+catch (e) { process.stderr.write(`truecopy: ${e && e.message || e}\n`); exitCode = 1; }
 // A report written to a pipe is queued when the reader is slower than the
 // writer, and exiting drops what is still queued: a large `--json` document
 // arrived cut off. An empty write is called back once everything before it
