@@ -36,7 +36,7 @@ jobs:
         # checkouts under pull_request_target, over-broad token permissions.
         language: [javascript-typescript, actions]
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@dc06a5a57c0284742401cc2b9fe3c50e4ac704d1 # main 2027-01-02, askalf/ci#349
+      - uses: askalf/ci/actions/checkout-with-retry@50124251850602254f76f959e0319ee287d1ff28 # main 2027-01-02, askalf/ci#348
         with:
           persist-credentials: false
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
