@@ -6,13 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-02
+
 ### Security
-- **Detection engine: redstamp 0.7.5 to 0.10.1.** On the old engine, `scan`,
+- **Detection engine: redstamp 0.7.5 to 0.10.2.** On the old engine, `scan`,
   `add`, `verify` and the gate could pass an instruction as clean when some
-  whitespace characters other than a plain space stood between its words, in a
-  tool description, a server's `instructions` or a skill file. Run
-  `truecopy verify` after upgrading, and `truecopy verify --mcp` for pinned
-  servers.
+  whitespace characters other than a plain space, or characters a person does
+  not see, stood between its words, in a tool description, a server's
+  `instructions` or a skill file. The new one also reads past a character of the
+  second kind inside a word. Run `truecopy verify` after upgrading, and
+  `truecopy verify --mcp` for pinned servers.
 
 ### Fixed
 - Messages from `guard`, `hook`, `trust`, the keychain and the MCP gate, and
