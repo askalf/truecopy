@@ -30,6 +30,6 @@ jobs:
         with:
           node-version: 20
       - name: truecopy verify
-        uses: askalf/truecopy-action@f3167df3da77498766419c1b8cfa0f88b8c0ddd4 # v1.2.0
+        uses: askalf/truecopy-action@d8d3384694ae67362dc0647b0e83364882a0090e # v1.3.0
         with:
           verify-attestation: 'true'
