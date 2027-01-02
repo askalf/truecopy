@@ -35,7 +35,7 @@ jobs:
       contents: read
       issues: write # open/close the drift issue
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@dc06a5a57c0284742401cc2b9fe3c50e4ac704d1 # main 2027-01-02, askalf/ci#349
+      - uses: askalf/ci/actions/checkout-with-retry@50124251850602254f76f959e0319ee287d1ff28 # main 2027-01-02, askalf/ci#348
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

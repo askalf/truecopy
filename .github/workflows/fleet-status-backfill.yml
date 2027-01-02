@@ -18,6 +18,6 @@ jobs:
       checks: read
       statuses: write
     steps:
-      - uses: askalf/ci/actions/fleet-status@dc06a5a57c0284742401cc2b9fe3c50e4ac704d1 # main 2027-01-02, askalf/ci#349
+      - uses: askalf/ci/actions/fleet-status@50124251850602254f76f959e0319ee287d1ff28 # main 2027-01-02, askalf/ci#348
         with:
           all-open: 'true'
